@@ -15,7 +15,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config = config::Config::from_env()?;
     info!("ow-mqtt v{} starting", env!("CARGO_PKG_VERSION"));
 
-    let auth = Arc::new(auth::CompositeAuth::new(config.auth.salt.clone()));
+    let auth = match auth::CompositeAuth::from_env(config.auth.salt.clone()) {
+        Ok(auth) => Arc::new(auth),
+        Err(e) => {
+            tracing::error!("failed to load static device credentials: {e}");
+            return Err(e.into());
+        }
+    };
 
     // Load initial registry from openwatt.eu if URL is configured
     if !config.registry.url.is_empty() {

@@ -13,7 +13,8 @@
 #   CONDUIT_API_ADMIN_TOKEN
 #
 # Env vars optional:
-#   CONDUIT_API_READ_TOKEN     # read-only API token for dashboard & metrics sidecar (must differ from ADMIN_TOKEN)
+#   CONDUIT_API_READ_TOKEN       # read-only API token for dashboard & metrics sidecar (must differ from ADMIN_TOKEN)
+#   CONDUIT_STATIC_DEVICES_FILE  # path inside container to 1st-gen static devices JSON (also bind-mount the file :ro)
 
 version: "3.8"
 
@@ -47,6 +48,9 @@ services:
       CONDUIT_AUTH_SALT: ${CONDUIT_AUTH_SALT}
       CONDUIT_API_ADMIN_TOKEN: ${CONDUIT_API_ADMIN_TOKEN}
       CONDUIT_API_READ_TOKEN: ${CONDUIT_API_READ_TOKEN:-}
+      CONDUIT_STATIC_DEVICES_FILE: ${CONDUIT_STATIC_DEVICES_FILE:-}
+    # volumes:
+    #   - /etc/conduit/be-devices.json:/etc/conduit/be-devices.json:ro
 
   # ── Test instance ────────────────────────────────────────────────
   conduit-test:
@@ -79,6 +83,7 @@ services:
       CONDUIT_AUTH_SALT: ${CONDUIT_AUTH_SALT}
       CONDUIT_API_ADMIN_TOKEN: ${CONDUIT_API_ADMIN_TOKEN}
       CONDUIT_API_READ_TOKEN: ${CONDUIT_API_READ_TOKEN:-}
+      CONDUIT_STATIC_DEVICES_FILE: ${CONDUIT_STATIC_DEVICES_FILE:-}
 
   # ── Nginx (TLS termination + dashboard + API proxy) ──────────────
   nginx:
