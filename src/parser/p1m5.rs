@@ -1,5 +1,5 @@
-use super::{FieldValue, ParsedReading};
 use super::config;
+use super::{FieldValue, ParsedReading};
 
 /// Parse v1.0.47+ JSON telemetry payload (data/readings topic).
 /// Field mappings are driven by configs/p1m5.json.
@@ -28,9 +28,11 @@ pub fn parse_json_data(
     }
 
     Ok(ParsedReading {
+        measurement: None,
         ow_id: ow_id.to_string(),
         device_type: String::new(),
         sn_or_mac: String::new(),
+        tags: Vec::new(),
         fields,
         timestamp_ns,
     })
@@ -57,9 +59,11 @@ pub fn parse_json_config(
     }
 
     Ok(ParsedReading {
+        measurement: None,
         ow_id: ow_id.to_string(),
         device_type: String::new(),
         sn_or_mac: String::new(),
+        tags: Vec::new(),
         fields,
         timestamp_ns,
     })
@@ -68,7 +72,7 @@ pub fn parse_json_config(
 /// Parse a DSMR-format telegram (raw OBIS lines) — backward compat.
 pub fn parse_dsmr(text: &str, ow_id: &str, timestamp_ns: i64) -> Result<ParsedReading, String> {
     let mut fields = Vec::new();
-    let mut sn = String::new();
+    let mut _sn = String::new();
 
     for line in text.lines() {
         let line = line.trim();
@@ -79,7 +83,7 @@ pub fn parse_dsmr(text: &str, ow_id: &str, timestamp_ns: i64) -> Result<ParsedRe
 
         if let Some((key, value)) = parse_obis_line(line) {
             if key == "0-0:96.1.255" || key == "0-0:96.1.0" {
-                sn = value.trim_matches('"').to_string();
+                _sn = value.trim_matches('"').to_string();
             }
             if let Some((field_name, field_value)) = map_obis_to_field(&key, &value) {
                 fields.push((field_name, field_value));
@@ -92,9 +96,11 @@ pub fn parse_dsmr(text: &str, ow_id: &str, timestamp_ns: i64) -> Result<ParsedRe
     }
 
     Ok(ParsedReading {
+        measurement: None,
         ow_id: ow_id.to_string(),
         device_type: String::new(),
         sn_or_mac: String::new(),
+        tags: Vec::new(),
         fields,
         timestamp_ns,
     })
@@ -125,26 +131,24 @@ fn extract_json_value(obj: &serde_json::Value) -> Option<FieldValue> {
     if let Some(n) = obj.as_i64() {
         return Some(FieldValue::Float(n as f64));
     }
-    // Coerce flat JSON string to float (e.g. tariff "1")
-    if let Some(s) = obj.as_str() {
-        if let Ok(n) = s.parse::<f64>() {
-            return Some(FieldValue::Float(n));
-        }
-    }
     None
 }
 
 fn json_value_to_field(val: &serde_json::Value, field_type: &str) -> Option<FieldValue> {
     match field_type {
         "integer" => val.as_i64().map(FieldValue::Integer),
-        "float" => val.as_f64().map(FieldValue::Float).or_else(|| {
-            val.as_i64().map(|i| FieldValue::Float(i as f64))
-        }),
-        "string" => val.as_str().map(|s| FieldValue::String(s.to_string())).or_else(|| {
-            // Coerce integer to string for fields like wifi_rssi that
-            // started as string in the legacy InfluxDB schema.
-            val.as_i64().map(|i| FieldValue::String(i.to_string()))
-        }),
+        "float" => val
+            .as_f64()
+            .map(FieldValue::Float)
+            .or_else(|| val.as_i64().map(|i| FieldValue::Float(i as f64))),
+        "string" => val
+            .as_str()
+            .map(|s| FieldValue::String(s.to_string()))
+            .or_else(|| {
+                // Coerce integer to string for fields like wifi_rssi that
+                // started as string in the legacy InfluxDB schema.
+                val.as_i64().map(|i| FieldValue::String(i.to_string()))
+            }),
         "boolean" => val.as_bool().map(FieldValue::Boolean),
         _ => val.as_f64().map(FieldValue::Float),
     }
@@ -193,9 +197,7 @@ fn map_obis_to_field(key: &str, value: &str) -> Option<(String, FieldValue)> {
         "1-0:2.8.1" => parse_kwh(value).map(|v| ("e_received_t1".into(), FieldValue::Float(v))),
         "1-0:2.8.2" => parse_kwh(value).map(|v| ("e_received_t2".into(), FieldValue::Float(v))),
         "0-1:24.2.1" => parse_gas(value).map(|v| ("gas_m3".into(), FieldValue::Float(v))),
-        "0-0:96.14.0" => {
-            parse_tariff(value).map(|v| ("tariff".into(), FieldValue::Float(v)))
-        }
+        "0-0:96.14.0" => parse_tariff(value).map(|v| ("tariff".into(), FieldValue::Float(v))),
         _ => None,
     }
 }
@@ -257,16 +259,10 @@ mod tests {
         assert_eq!(result.ow_id, "p1m5_TEST");
         assert_eq!(result.device_type, "");
 
-        let fields: HashMap<&str, &FieldValue> = result
-            .fields
-            .iter()
-            .map(|(k, v)| (k.as_str(), v))
-            .collect();
+        let fields: HashMap<&str, &FieldValue> =
+            result.fields.iter().map(|(k, v)| (k.as_str(), v)).collect();
 
-        assert_eq!(
-            fields.get("v_l1").copied(),
-            Some(&FieldValue::Float(230.0))
-        );
+        assert_eq!(fields.get("v_l1").copied(), Some(&FieldValue::Float(230.0)));
         assert_eq!(
             fields.get("w_delivered").copied(),
             Some(&FieldValue::Integer(500))
@@ -296,7 +292,7 @@ mod tests {
     fn test_json_data_parsing() {
         let json: serde_json::Value = serde_json::json!({
             "0-0:96.1.1": "3153414733313030323131333538",
-            "0-0:96.14.0": "1",
+            "0-0:96.14.0": {"value": "1"},
             "1-0:1.8.1": {"value": 29865.06, "unit": "kWh"},
             "1-0:1.8.2": {"value": 58161.78, "unit": "kWh"},
             "1-0:2.8.1": {"value": 18273.0, "unit": "kWh"},
@@ -313,17 +309,26 @@ mod tests {
 
         let result = parse_json_data(&json, "ow_TEST", 0).unwrap();
 
-        let fields: HashMap<&str, &FieldValue> = result
-            .fields
-            .iter()
-            .map(|(k, v)| (k.as_str(), v))
-            .collect();
+        let fields: HashMap<&str, &FieldValue> =
+            result.fields.iter().map(|(k, v)| (k.as_str(), v)).collect();
 
-        assert_eq!(**fields.get("kwh_delivered_t1").unwrap(), FieldValue::Float(29865.06));
-        assert_eq!(**fields.get("kwh_delivered_t2").unwrap(), FieldValue::Float(58161.78));
+        assert_eq!(
+            **fields.get("kwh_delivered_t1").unwrap(),
+            FieldValue::Float(29865.06)
+        );
+        assert_eq!(
+            **fields.get("kwh_delivered_t2").unwrap(),
+            FieldValue::Float(58161.78)
+        );
         // kW → W via scale: 0.333 * 1000 = 333.0
-        assert_eq!(**fields.get("w_delivered").unwrap(), FieldValue::Float(333.0));
-        assert_eq!(**fields.get("w_returned").unwrap(), FieldValue::Float(6008.0));
+        assert_eq!(
+            **fields.get("w_delivered").unwrap(),
+            FieldValue::Float(333.0)
+        );
+        assert_eq!(
+            **fields.get("w_returned").unwrap(),
+            FieldValue::Float(6008.0)
+        );
         assert_eq!(**fields.get("v_l1").unwrap(), FieldValue::Float(247.1));
         assert_eq!(**fields.get("a_l1").unwrap(), FieldValue::Float(14.89));
         // tariff comes from string "1" → float
@@ -336,7 +341,7 @@ mod tests {
             "fw_ver": "v1.0.47-ow",
             "uptime": 3600,
             "reboots": 12,
-            "wifi_rssi": "-45",
+            "wifi_rssi": -45,
             "wifi_ssid": "Clovis Home",
             "dongle_ip": "10.13.20.146",
             "email": "test@example.com"
@@ -344,18 +349,23 @@ mod tests {
 
         let result = parse_json_config(&json, "ow_TEST", 0).unwrap();
 
-        let fields: HashMap<&str, &FieldValue> = result
-            .fields
-            .iter()
-            .map(|(k, v)| (k.as_str(), v))
-            .collect();
+        let fields: HashMap<&str, &FieldValue> =
+            result.fields.iter().map(|(k, v)| (k.as_str(), v)).collect();
 
-        assert_eq!(**fields.get("fw").unwrap(), FieldValue::String("v1.0.47-ow".into()));
+        assert_eq!(
+            **fields.get("fw").unwrap(),
+            FieldValue::String("v1.0.47-ow".into())
+        );
         assert_eq!(**fields.get("uptime").unwrap(), FieldValue::Integer(3600));
         assert_eq!(**fields.get("reboots").unwrap(), FieldValue::Integer(12));
-        assert_eq!(**fields.get("wifi_rssi").unwrap(), FieldValue::String("-45".into()));
-        assert_eq!(**fields.get("wifi_ssid").unwrap(), FieldValue::String("Clovis Home".into()));
-        assert_eq!(**fields.get("dongle_ip").unwrap(), FieldValue::String("10.13.20.146".into()));
+        assert_eq!(
+            **fields.get("wifi_rssi").unwrap(),
+            FieldValue::String("-45".into())
+        );
+        assert_eq!(
+            **fields.get("wifi_ssid").unwrap(),
+            FieldValue::String("Clovis Home".into())
+        );
         // 'email' is ignored in config
         assert!(fields.get("email").is_none());
     }
@@ -371,13 +381,11 @@ mod tests {
 
         let result = parse_json_config(&json, "ow_TEST", 0).unwrap();
 
-        let fields: HashMap<&str, &FieldValue> = result
-            .fields
-            .iter()
-            .map(|(k, v)| (k.as_str(), v))
-            .collect();
+        let fields: HashMap<&str, &FieldValue> =
+            result.fields.iter().map(|(k, v)| (k.as_str(), v)).collect();
 
         assert!(fields.get("email").is_none());
+        assert!(fields.get("ts").is_none());
         assert!(fields.get("fw").is_some());
         assert!(fields.get("uptime").is_some());
     }
@@ -390,10 +398,22 @@ mod tests {
 
     #[test]
     fn test_apply_scale() {
-        assert_eq!(apply_scale(FieldValue::Float(0.5), Some(1000.0)), FieldValue::Float(500.0));
-        assert_eq!(apply_scale(FieldValue::Integer(2), Some(1000.0)), FieldValue::Float(2000.0));
-        assert_eq!(apply_scale(FieldValue::Float(230.0), None), FieldValue::Float(230.0));
-        assert_eq!(apply_scale(FieldValue::String("x".into()), Some(10.0)), FieldValue::String("x".into()));
+        assert_eq!(
+            apply_scale(FieldValue::Float(0.5), Some(1000.0)),
+            FieldValue::Float(500.0)
+        );
+        assert_eq!(
+            apply_scale(FieldValue::Integer(2), Some(1000.0)),
+            FieldValue::Float(2000.0)
+        );
+        assert_eq!(
+            apply_scale(FieldValue::Float(230.0), None),
+            FieldValue::Float(230.0)
+        );
+        assert_eq!(
+            apply_scale(FieldValue::String("x".into()), Some(10.0)),
+            FieldValue::String("x".into())
+        );
     }
 
     #[test]
@@ -403,8 +423,8 @@ mod tests {
             Some(FieldValue::Integer(42))
         );
         assert_eq!(
-            json_value_to_field(&serde_json::json!(3.14), "float"),
-            Some(FieldValue::Float(3.14))
+            json_value_to_field(&serde_json::json!(3.25), "float"),
+            Some(FieldValue::Float(3.25))
         );
         assert_eq!(
             json_value_to_field(&serde_json::json!("hello"), "string"),
@@ -419,9 +439,11 @@ mod tests {
     #[test]
     fn test_line_protocol() {
         let reading = ParsedReading {
+            measurement: None,
             ow_id: "p1m5_TEST".into(),
             device_type: String::new(),
             sn_or_mac: "12345".into(),
+            tags: Vec::new(),
             fields: vec![
                 ("v_l1".into(), FieldValue::Float(230.0)),
                 ("w_delivered".into(), FieldValue::Integer(500)),

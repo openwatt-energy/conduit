@@ -1,8 +1,7 @@
-use crate::auth::{AuthError, AuthProvider, AclResult};
+use crate::auth::{AclResult, AuthError, AuthProvider};
 use crate::mqtt::protocol::Connect;
 use async_trait::async_trait;
 use std::collections::HashMap;
-use std::sync::OnceLock;
 
 static BE_DEVICES_JSON: &str = include_str!("../../configs/be-devices.json");
 
@@ -45,9 +44,7 @@ impl AuthProvider for StaticDeviceAuth {
         let username = connect.username.clone().unwrap_or_default();
 
         if let Some(expected_pw) = self.passwords.get(&username) {
-            let provided_pw = String::from_utf8_lossy(
-                connect.password.as_deref().unwrap_or(b"")
-            );
+            let provided_pw = String::from_utf8_lossy(connect.password.as_deref().unwrap_or(b""));
             if provided_pw == *expected_pw {
                 return Ok(username);
             }
@@ -56,10 +53,13 @@ impl AuthProvider for StaticDeviceAuth {
         Err(AuthError::UnknownDevice)
     }
 
-fn check_topic_access(&self, client_id: &str, topic: &str, _is_subscribe: bool) -> AclResult {
+    fn check_topic_access(&self, client_id: &str, topic: &str, _is_subscribe: bool) -> AclResult {
         let mac_lower = client_id.to_lowercase();
+        if mac_lower.is_empty() {
+            return AclResult { allowed: false };
+        }
         let topic_clean = topic.trim_start_matches('/').to_lowercase();
-        let allowed = topic_clean.starts_with(&format!("bepr/{mac_lower}"));
+        let allowed = crate::auth::topic_matches_prefix(&topic_clean, &format!("bepr/{mac_lower}"));
         AclResult { allowed }
     }
 
@@ -86,8 +86,6 @@ mod tests {
     async fn test_auth_success() {
         let auth = StaticDeviceAuth::from_embedded();
         let connect = Connect {
-            protocol_name: Some("MQTT".into()),
-            protocol_level: 4,
             clean_session: true,
             keep_alive: 60,
             client_id: "3030F9FD9234".into(),
@@ -104,8 +102,6 @@ mod tests {
     async fn test_auth_bad_password() {
         let auth = StaticDeviceAuth::from_embedded();
         let connect = Connect {
-            protocol_name: Some("MQTT".into()),
-            protocol_level: 4,
             clean_session: true,
             keep_alive: 60,
             client_id: "34B7DA9882EF".into(),
@@ -120,8 +116,6 @@ mod tests {
     async fn test_auth_unknown() {
         let auth = StaticDeviceAuth::from_embedded();
         let connect = Connect {
-            protocol_name: Some("MQTT".into()),
-            protocol_level: 4,
             clean_session: true,
             keep_alive: 60,
             client_id: "UNKNOWN".into(),
@@ -135,10 +129,26 @@ mod tests {
     #[test]
     fn test_acl_bepr_topic() {
         let auth = StaticDeviceAuth::from_embedded();
-        assert!(auth.check_topic_access("3030F9FD9234", "BEPR/3030f9fd9234/data", false).allowed);
-        assert!(auth.check_topic_access("3030F9FD9234", "BEPR/other/data", false).allowed == false);
+        assert!(
+            auth.check_topic_access("3030F9FD9234", "BEPR/3030f9fd9234/data", false)
+                .allowed
+        );
+        assert!(
+            !auth
+                .check_topic_access("3030F9FD9234", "BEPR/other/data", false)
+                .allowed
+        );
         // Leading slash
-        assert!(auth.check_topic_access("3030F9FD9234", "/BEPR/3030f9fd9234/LWT", false).allowed);
+        assert!(
+            auth.check_topic_access("3030F9FD9234", "/BEPR/3030f9fd9234/LWT", false)
+                .allowed
+        );
+        // Exact segment boundary
+        assert!(
+            !auth
+                .check_topic_access("3030F9FD9234", "BEPR/3030f9fd9234extra/cmd", true)
+                .allowed
+        );
     }
 
     #[test]

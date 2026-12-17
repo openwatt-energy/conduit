@@ -11,6 +11,9 @@
 #   CONDUIT_REGISTRY_API_KEY
 #   CONDUIT_AUTH_SALT
 #   CONDUIT_API_ADMIN_TOKEN
+#
+# Env vars optional:
+#   CONDUIT_API_READ_TOKEN     # read-only API token for dashboard & metrics sidecar (must differ from ADMIN_TOKEN)
 
 version: "3.8"
 
@@ -43,6 +46,7 @@ services:
       CONDUIT_REGISTRY_API_KEY: ${CONDUIT_REGISTRY_API_KEY}
       CONDUIT_AUTH_SALT: ${CONDUIT_AUTH_SALT}
       CONDUIT_API_ADMIN_TOKEN: ${CONDUIT_API_ADMIN_TOKEN}
+      CONDUIT_API_READ_TOKEN: ${CONDUIT_API_READ_TOKEN:-}
 
   # ── Test instance ────────────────────────────────────────────────
   conduit-test:
@@ -74,6 +78,7 @@ services:
       CONDUIT_REGISTRY_API_KEY: ${CONDUIT_REGISTRY_API_KEY}
       CONDUIT_AUTH_SALT: ${CONDUIT_AUTH_SALT}
       CONDUIT_API_ADMIN_TOKEN: ${CONDUIT_API_ADMIN_TOKEN}
+      CONDUIT_API_READ_TOKEN: ${CONDUIT_API_READ_TOKEN:-}
 
   # ── Nginx (TLS termination + dashboard + API proxy) ──────────────
   nginx:

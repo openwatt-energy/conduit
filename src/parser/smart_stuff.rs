@@ -1,12 +1,11 @@
-use super::{FieldValue, ParsedReading};
 use super::config;
+use super::{FieldValue, ParsedReading};
 use serde_json::Value;
 
 /// Parse a Smart Stuff / BEPR `/data` JSON payload.
 /// Field mappings driven by configs/smartstuff.json.
 pub fn parse_json(text: &str, ow_id: &str, timestamp_ns: i64) -> Result<ParsedReading, String> {
-    let v: Value =
-        serde_json::from_str(text).map_err(|e| format!("JSON parse error: {e}"))?;
+    let v: Value = serde_json::from_str(text).map_err(|e| format!("JSON parse error: {e}"))?;
 
     let cfg = &config::get_config().smartstuff;
     let data_cfg = &cfg.topics["data"].fields;
@@ -38,9 +37,11 @@ pub fn parse_json(text: &str, ow_id: &str, timestamp_ns: i64) -> Result<ParsedRe
     }
 
     Ok(ParsedReading {
+        measurement: None,
         ow_id: ow_id.to_string(),
         device_type: String::new(),
         sn_or_mac: String::new(),
+        tags: Vec::new(),
         fields,
         timestamp_ns,
     })
@@ -74,9 +75,11 @@ pub fn parse_variable(
 
     match fv {
         Some(val) => Ok(ParsedReading {
+            measurement: None,
             ow_id: ow_id.to_string(),
             device_type: String::new(),
             sn_or_mac: String::new(),
+            tags: Vec::new(),
             fields: vec![(mapping.name.clone(), val)],
             timestamp_ns,
         }),
@@ -109,15 +112,18 @@ mod tests {
         assert_eq!(result.ow_id, "ow_AABBCCDDEEFF");
         assert_eq!(result.device_type, "");
 
-        let fields: std::collections::HashMap<&str, &FieldValue> = result
-            .fields
-            .iter()
-            .map(|(k, v)| (k.as_str(), v))
-            .collect();
+        let fields: std::collections::HashMap<&str, &FieldValue> =
+            result.fields.iter().map(|(k, v)| (k.as_str(), v)).collect();
 
         // power_delivered 0.500 kW → 500 W via scale
-        assert_eq!(**fields.get("w_delivered").unwrap(), FieldValue::Float(500.0));
-        assert_eq!(**fields.get("w_returned").unwrap(), FieldValue::Float(100.0));
+        assert_eq!(
+            **fields.get("w_delivered").unwrap(),
+            FieldValue::Float(500.0)
+        );
+        assert_eq!(
+            **fields.get("w_returned").unwrap(),
+            FieldValue::Float(100.0)
+        );
         assert_eq!(**fields.get("v_l1").unwrap(), FieldValue::Float(230.0));
         assert_eq!(
             **fields.get("kwh_delivered_t1").unwrap(),

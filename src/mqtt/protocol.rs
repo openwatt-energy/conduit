@@ -17,8 +17,6 @@ pub enum Packet {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Connect {
-    pub protocol_name: Option<String>,
-    pub protocol_level: u8,
     pub client_id: String,
     pub clean_session: bool,
     pub keep_alive: u16,
@@ -162,26 +160,20 @@ impl Packet {
         let mut payload = payload.freeze();
 
         match packet_type {
-            CONNECT => Ok(Some(Packet::Connect(decode_connect(
-                &mut payload, flags,
-            )?))),
+            CONNECT => Ok(Some(Packet::Connect(decode_connect(&mut payload, flags)?))),
             CONNACK => Ok(Some(Packet::ConnAck(decode_connack(&mut payload)?))),
-            PUBLISH => Ok(Some(Packet::Publish(decode_publish(
-                &mut payload, flags,
-            )?))),
-            PUBACK => {
-                Ok(Some(Packet::PubAck(read_u16(&mut payload)?)))
-            }
+            PUBLISH => Ok(Some(Packet::Publish(decode_publish(&mut payload, flags)?))),
+            PUBACK => Ok(Some(Packet::PubAck(read_u16(&mut payload)?))),
             SUBSCRIBE => Ok(Some(Packet::Subscribe(decode_subscribe(
-                &mut payload, flags,
+                &mut payload,
+                flags,
             )?))),
             SUBACK => Ok(Some(Packet::SubAck(decode_suback(&mut payload)?))),
             UNSUBSCRIBE => Ok(Some(Packet::Unsubscribe(decode_unsubscribe(
-                &mut payload, flags,
+                &mut payload,
+                flags,
             )?))),
-            UNSUBACK => {
-                Ok(Some(Packet::UnsubAck(read_u16(&mut payload)?)))
-            }
+            UNSUBACK => Ok(Some(Packet::UnsubAck(read_u16(&mut payload)?))),
             PINGREQ => Ok(Some(Packet::PingReq)),
             PINGRESP => Ok(Some(Packet::PingResp)),
             DISCONNECT => Ok(Some(Packet::Disconnect)),
@@ -347,7 +339,11 @@ fn decode_connect(src: &mut Bytes, _flags: u8) -> Result<Connect, DecodeError> {
         None
     };
 
-    let username = if has_username { Some(read_utf8(src)?) } else { None };
+    let username = if has_username {
+        Some(read_utf8(src)?)
+    } else {
+        None
+    };
     let password = if has_password {
         if src.remaining() < 2 {
             return Err(DecodeError::Incomplete);
@@ -362,8 +358,6 @@ fn decode_connect(src: &mut Bytes, _flags: u8) -> Result<Connect, DecodeError> {
     };
 
     Ok(Connect {
-        protocol_name: Some(proto_name),
-        protocol_level: proto_level,
         client_id,
         clean_session,
         keep_alive,
@@ -383,7 +377,9 @@ fn encode_connect(p: &Connect, dst: &mut BytesMut) {
     if let Some(ref w) = p.will {
         flags |= 0x04;
         flags |= (w.qos & 0x03) << 3;
-        if w.retain { flags |= 0x20; }
+        if w.retain {
+            flags |= 0x20;
+        }
     }
     if p.username.is_some() {
         flags |= 0x80;
@@ -436,14 +432,13 @@ fn encode_connack(p: &ConnAck, dst: &mut BytesMut) {
 fn decode_publish(src: &mut Bytes, flags: u8) -> Result<Publish, DecodeError> {
     let dup = (flags & 0x08) != 0;
     let qos = (flags >> 1) & 0x03;
+    if qos == 3 {
+        return Err(DecodeError::InvalidFixedHeader);
+    }
     let retain = (flags & 0x01) != 0;
 
     let topic = read_utf8(src)?;
-    let packet_id = if qos > 0 {
-        Some(read_u16(src)?)
-    } else {
-        None
-    };
+    let packet_id = if qos > 0 { Some(read_u16(src)?) } else { None };
 
     let payload = src.split_to(src.remaining());
 
@@ -458,18 +453,22 @@ fn decode_publish(src: &mut Bytes, flags: u8) -> Result<Publish, DecodeError> {
 }
 
 fn encode_publish(p: &Publish, dst: &mut BytesMut) {
+    let qos = p.qos & 0x03;
     let mut flags: u8 = 0;
-    if p.dup {
+    // MQTT 3.1.1 §3.3.1.1: DUP MUST be 0 for all QoS 0 messages.
+    if qos > 0 && p.dup {
         flags |= 0x08;
     }
-    flags |= (p.qos & 0x03) << 1;
+    flags |= qos << 1;
     if p.retain {
         flags |= 0x01;
     }
 
     let mut payload = BytesMut::new();
     write_utf8(&p.topic, &mut payload);
-    if let Some(id) = p.packet_id {
+    // MQTT 3.1.1 §3.3.2.2: Packet Identifier is present iff QoS > 0, and MUST be non-zero.
+    if qos >= 1 {
+        let id = p.packet_id.filter(|&v| v != 0).unwrap_or(1);
         payload.put_u16(id);
     }
     payload.extend_from_slice(&p.payload);
@@ -518,7 +517,10 @@ fn decode_suback(src: &mut Bytes) -> Result<SubAck, DecodeError> {
     while src.has_remaining() {
         return_codes.push(src.get_u8());
     }
-    Ok(SubAck { packet_id, return_codes })
+    Ok(SubAck {
+        packet_id,
+        return_codes,
+    })
 }
 
 fn encode_suback(p: &SubAck, dst: &mut BytesMut) {
@@ -574,8 +576,6 @@ mod tests {
     #[test]
     fn test_connect_roundtrip() {
         roundtrip(Packet::Connect(Connect {
-            protocol_name: Some("MQTT".into()),
-            protocol_level: 4,
             client_id: "P1ABC123".into(),
             clean_session: true,
             keep_alive: 60,
@@ -588,8 +588,6 @@ mod tests {
     #[test]
     fn test_connect_minimal() {
         roundtrip(Packet::Connect(Connect {
-            protocol_name: Some("MQTT".into()),
-            protocol_level: 4,
             client_id: "test".into(),
             clean_session: false,
             keep_alive: 30,
@@ -625,11 +623,7 @@ mod tests {
 
     #[test]
     fn test_simple_packets() {
-        for pkt in [
-            Packet::PingReq,
-            Packet::PingResp,
-            Packet::Disconnect,
-        ] {
+        for pkt in [Packet::PingReq, Packet::PingResp, Packet::Disconnect] {
             let mut buf = BytesMut::new();
             pkt.encode(&mut buf);
             let decoded = Packet::decode(&mut buf).unwrap().unwrap();
@@ -641,10 +635,7 @@ mod tests {
     fn test_subscribe_roundtrip() {
         roundtrip(Packet::Subscribe(Subscribe {
             packet_id: 1,
-            topics: vec![
-                ("P1M5/ABC/command".into(), 1),
-                ("test/#".into(), 0),
-            ],
+            topics: vec![("P1M5/ABC/command".into(), 1), ("test/#".into(), 0)],
         }));
     }
 
@@ -655,5 +646,104 @@ mod tests {
 
         let mut buf = BytesMut::from(&b"\x10\x05"[..]);
         assert!(matches!(Packet::decode(&mut buf), Ok(None)));
+    }
+
+    #[test]
+    fn test_publish_qos0_wire_bytes_exact() {
+        let topic = "P1M5/P1855EA8/cmd";
+        let payload = br#"{"cmd":"check_ota"}"#;
+        let pkt = Packet::Publish(Publish {
+            dup: false,
+            qos: 0,
+            retain: false,
+            topic: topic.into(),
+            packet_id: None,
+            payload: Bytes::from_static(payload),
+        });
+
+        let mut buf = BytesMut::new();
+        pkt.encode(&mut buf);
+
+        assert_eq!(buf[0], 0x30);
+        let expected_rem_len = 2 + topic.len() + payload.len();
+        assert_eq!(buf[1] as usize, expected_rem_len);
+        assert_eq!(u16::from_be_bytes([buf[2], buf[3]]) as usize, topic.len());
+        assert_eq!(&buf[4..4 + topic.len()], topic.as_bytes());
+        assert_eq!(&buf[4 + topic.len()..], payload);
+
+        let decoded = Packet::decode(&mut buf).unwrap().unwrap();
+        assert_eq!(decoded, pkt);
+    }
+
+    #[test]
+    fn test_publish_qos0_strips_dup_and_packet_id() {
+        let pkt = Packet::Publish(Publish {
+            dup: true,
+            qos: 0,
+            retain: false,
+            topic: "P1M5/P1855EA8/cmd".into(),
+            packet_id: Some(99),
+            payload: Bytes::from_static(br#"{"cmd":"check_ota"}"#),
+        });
+
+        let mut buf = BytesMut::new();
+        pkt.encode(&mut buf);
+
+        // Fixed header MUST be 0x30 (DUP cleared) with no 2-byte packet_id.
+        assert_eq!(buf[0], 0x30);
+        let expected_rem_len = 2 + "P1M5/P1855EA8/cmd".len() + br#"{"cmd":"check_ota"}"#.len();
+        assert_eq!(buf[1] as usize, expected_rem_len);
+
+        let decoded = Packet::decode(&mut buf).unwrap().unwrap();
+        match decoded {
+            Packet::Publish(p) => {
+                assert!(!p.dup);
+                assert_eq!(p.qos, 0);
+                assert_eq!(p.packet_id, None);
+                assert_eq!(p.topic, "P1M5/P1855EA8/cmd");
+                assert_eq!(p.payload.as_ref(), br#"{"cmd":"check_ota"}"#);
+            }
+            other => panic!("expected Publish, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_publish_qos1_always_writes_nonzero_packet_id() {
+        for pid in [None, Some(0)] {
+            let pkt = Packet::Publish(Publish {
+                dup: false,
+                qos: 1,
+                retain: false,
+                topic: "P1M5/P1855EA8/cmd".into(),
+                packet_id: pid,
+                payload: Bytes::from_static(br#"{"cmd":"reboot"}"#),
+            });
+
+            let mut buf = BytesMut::new();
+            pkt.encode(&mut buf);
+
+            assert_eq!(buf[0], 0x32);
+            let topic_end = 4 + "P1M5/P1855EA8/cmd".len();
+            assert_eq!(u16::from_be_bytes([buf[topic_end], buf[topic_end + 1]]), 1);
+            assert_eq!(&buf[topic_end + 2..], br#"{"cmd":"reboot"}"#);
+
+            let decoded = Packet::decode(&mut buf).unwrap().unwrap();
+            match decoded {
+                Packet::Publish(p) => {
+                    assert_eq!(p.qos, 1);
+                    assert_eq!(p.packet_id, Some(1));
+                    assert_eq!(p.payload.as_ref(), br#"{"cmd":"reboot"}"#);
+                }
+                other => panic!("expected Publish, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn test_decode_publish_rejects_qos3() {
+        // 0x36 = PUBLISH (3 << 4) | QoS 3 (0b11 << 1)
+        let mut buf = BytesMut::from(&b"\x36\x05\x00\x01a\x00\x01"[..]);
+        let err = Packet::decode(&mut buf).unwrap_err();
+        assert!(matches!(err, DecodeError::InvalidFixedHeader));
     }
 }
