@@ -41,6 +41,7 @@ pub struct InfluxConfig {
 pub struct ApiConfig {
     pub addr: SocketAddr,
     pub admin_token: String,
+    pub read_token: String,
 }
 
 #[derive(Clone, Debug)]
@@ -109,7 +110,8 @@ impl Config {
             },
             api: ApiConfig {
                 addr: api_addr,
-                admin_token: env_str("CONDUIT_API_ADMIN_TOKEN", ""),
+                admin_token: normalize_token(&env_str("CONDUIT_API_ADMIN_TOKEN", "")),
+                read_token: normalize_token(&env_str("CONDUIT_API_READ_TOKEN", "")),
             },
             registry: RegistryConfig {
                 url: env_str("CONDUIT_REGISTRY_URL", ""),
@@ -126,6 +128,10 @@ impl Config {
             },
         })
     }
+}
+
+pub(crate) fn normalize_token(raw: &str) -> String {
+    raw.trim().to_string()
 }
 
 fn env_str(key: &str, default: &str) -> String {
@@ -154,4 +160,52 @@ fn env_u64(key: &str, default: u64) -> u64 {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(default)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_normalize_token_trims_and_handles_whitespace_only() {
+        assert_eq!(normalize_token(""), "");
+        assert_eq!(normalize_token("   "), "");
+        assert_eq!(normalize_token("\t\r\n "), "");
+        assert_eq!(normalize_token("secret\n"), "secret");
+        assert_eq!(normalize_token("  read-tok\r\n"), "read-tok");
+        assert_eq!(normalize_token("mid space"), "mid space");
+    }
+
+    #[test]
+    fn test_config_from_env_trims_api_tokens() {
+        let prev_admin = std::env::var("CONDUIT_API_ADMIN_TOKEN").ok();
+        let prev_read = std::env::var("CONDUIT_API_READ_TOKEN").ok();
+
+        std::env::set_var("CONDUIT_API_ADMIN_TOKEN", "  admin-secret\r\n");
+        std::env::set_var("CONDUIT_API_READ_TOKEN", "\tread-secret\n");
+        let cfg = Config::from_env().expect("Config::from_env should succeed");
+        assert_eq!(cfg.api.admin_token, "admin-secret");
+        assert_eq!(cfg.api.read_token, "read-secret");
+
+        std::env::set_var("CONDUIT_API_ADMIN_TOKEN", "   \n");
+        std::env::set_var("CONDUIT_API_READ_TOKEN", "\t\r\n");
+        let cfg_ws = Config::from_env().expect("Config::from_env should succeed");
+        assert!(cfg_ws.api.admin_token.is_empty());
+        assert!(cfg_ws.api.read_token.is_empty());
+
+        std::env::remove_var("CONDUIT_API_ADMIN_TOKEN");
+        std::env::remove_var("CONDUIT_API_READ_TOKEN");
+        let cfg_unset = Config::from_env().expect("Config::from_env should succeed");
+        assert!(cfg_unset.api.admin_token.is_empty());
+        assert!(cfg_unset.api.read_token.is_empty());
+
+        match prev_admin {
+            Some(v) => std::env::set_var("CONDUIT_API_ADMIN_TOKEN", v),
+            None => std::env::remove_var("CONDUIT_API_ADMIN_TOKEN"),
+        }
+        match prev_read {
+            Some(v) => std::env::set_var("CONDUIT_API_READ_TOKEN", v),
+            None => std::env::remove_var("CONDUIT_API_READ_TOKEN"),
+        }
+    }
 }

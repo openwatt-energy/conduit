@@ -2,14 +2,17 @@ use crate::config::LimitsConfig;
 use crate::mqtt::protocol::*;
 use crate::parser::{FieldValue, ParsedReading, TelemetryPacket};
 use bytes::BytesMut;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::collections::HashMap;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio::time::Duration;
 use tracing::{debug, info, warn};
+
+/// Aggregated `(firmwares, vendors)` count vectors returned by [`ServerStats::firmware_summary`].
+pub type FirmwareSummary = (Vec<(String, usize)>, Vec<(String, usize)>);
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct AuthFailure {
@@ -29,13 +32,15 @@ pub struct ServerStats {
     /// Global dedup of ACL denials, keyed by `device|topic` with last-seen
     /// timestamp. Prevents reconnection from re-spamming the same denial.
     pub denied_seen: Arc<Mutex<HashMap<String, std::time::Instant>>>,
-    /// Connected-device metadata, keyed by client_id: (fw_version, customer).
+    /// Known-device metadata from `/sys/` telemetry, keyed by `client_id`: `(fw_version, customer)`.
     pub firmware: Arc<Mutex<HashMap<String, (String, String)>>>,
 }
 
 const MAX_RECENT_FAILURES: usize = 50;
 const DENIAL_DEDUP_TTL: std::time::Duration = std::time::Duration::from_secs(3600);
 const MAX_DENIAL_CACHE: usize = 512;
+const MAX_FIRMWARE_ENTRIES: usize = 10_000;
+const MAX_METADATA_LEN: usize = 128;
 
 impl ServerStats {
     pub fn new() -> Self {
@@ -50,37 +55,57 @@ impl ServerStats {
         }
     }
 
-    /// Record a device's firmware version + customer from a sys/config message.
+    /// Record a device's firmware version + customer from `/sys/` telemetry.
     pub fn record_firmware(&self, client_id: &str, fw_version: &str, customer: &str) {
-        let mut map = self.firmware.lock().unwrap();
-        map.insert(client_id.to_string(), (fw_version.to_string(), customer.to_string()));
+        let client_id = client_id.trim();
+        let fw_version = fw_version.trim();
+        let customer = customer.trim();
+        if client_id.is_empty() || fw_version.is_empty() {
+            return;
+        }
+        let fw: String = fw_version.chars().take(MAX_METADATA_LEN).collect();
+        let cust: String = customer.chars().take(MAX_METADATA_LEN).collect();
+
+        let mut map = self.firmware.lock().unwrap_or_else(|e| e.into_inner());
+        if map.contains_key(client_id) || map.len() < MAX_FIRMWARE_ENTRIES {
+            map.insert(client_id.to_string(), (fw, cust));
+        }
     }
 
     /// Summarise firmware + vendor distribution over currently-known devices.
-    pub fn firmware_summary(&self) -> (Vec<(String, usize)>, Vec<(String, usize)>) {
-        let map = self.firmware.lock().unwrap();
+    pub fn firmware_summary(&self) -> FirmwareSummary {
         let mut fw: HashMap<String, usize> = HashMap::new();
         let mut vendors: HashMap<String, usize> = HashMap::new();
-        for (fw_ver, customer) in map.values() {
-            *fw.entry(fw_ver.clone()).or_insert(0) += 1;
-            let vendor = if customer.is_empty() { "unknown" } else { customer };
-            *vendors.entry(vendor.to_string()).or_insert(0) += 1;
+        {
+            let map = self.firmware.lock().unwrap_or_else(|e| e.into_inner());
+            for (fw_ver, customer) in map.values() {
+                *fw.entry(fw_ver.clone()).or_insert(0) += 1;
+                let vendor = if customer.is_empty() {
+                    "unknown"
+                } else {
+                    customer.as_str()
+                };
+                *vendors.entry(vendor.to_string()).or_insert(0) += 1;
+            }
         }
         let mut fw_vec: Vec<(String, usize)> = fw.into_iter().collect();
         let mut vendor_vec: Vec<(String, usize)> = vendors.into_iter().collect();
-        fw_vec.sort_by(|a, b| b.1.cmp(&a.1));
-        vendor_vec.sort_by(|a, b| b.1.cmp(&a.1));
+        fw_vec.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        vendor_vec.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         (fw_vec, vendor_vec)
     }
 
     pub fn record_auth_failure(&self, username: &str, client_id: &str, ip: &str) {
         let mut failures = self.recent_auth_failures.lock().unwrap();
-        failures.insert(0, AuthFailure {
-            timestamp: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-            username: username.to_string(),
-            client_id: client_id.to_string(),
-            ip: ip.to_string(),
-        });
+        failures.insert(
+            0,
+            AuthFailure {
+                timestamp: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                username: username.to_string(),
+                client_id: client_id.to_string(),
+                ip: ip.to_string(),
+            },
+        );
         failures.truncate(MAX_RECENT_FAILURES);
     }
 
@@ -105,21 +130,45 @@ impl ServerStats {
     }
 }
 
+impl Default for ServerStats {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 pub async fn run_tcp_listener(
     addr: std::net::SocketAddr,
     auth: Arc<dyn crate::auth::AuthProvider>,
     influx_tx: mpsc::Sender<ParsedReading>,
     command_subscribers: Arc<
-        tokio::sync::RwLock<
-            std::collections::HashMap<String, mpsc::UnboundedSender<Packet>>,
-        >,
+        tokio::sync::RwLock<std::collections::HashMap<String, mpsc::UnboundedSender<Packet>>>,
     >,
     stats: ServerStats,
     limits: LimitsConfig,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
     info!("MQTT TCP listener on {}", addr);
+    serve_tcp_listener(
+        listener,
+        auth,
+        influx_tx,
+        command_subscribers,
+        stats,
+        limits,
+    )
+    .await
+}
 
+pub async fn serve_tcp_listener(
+    listener: tokio::net::TcpListener,
+    auth: Arc<dyn crate::auth::AuthProvider>,
+    influx_tx: mpsc::Sender<ParsedReading>,
+    command_subscribers: Arc<
+        tokio::sync::RwLock<std::collections::HashMap<String, mpsc::UnboundedSender<Packet>>>,
+    >,
+    stats: ServerStats,
+    limits: LimitsConfig,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let semaphore = Arc::new(tokio::sync::Semaphore::new(limits.max_connections));
 
     loop {
@@ -144,15 +193,8 @@ pub async fn run_tcp_listener(
             stats
                 .connections
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if let Err(e) = handle_connection(
-                stream,
-                auth,
-                influx_tx,
-                cmd_subs,
-                stats.clone(),
-                limits,
-            )
-            .await
+            if let Err(e) =
+                handle_connection(stream, auth, influx_tx, cmd_subs, stats.clone(), limits).await
             {
                 debug!("peer {peer_addr} disconnected: {e}");
             }
@@ -168,26 +210,26 @@ async fn handle_connection(
     auth: Arc<dyn crate::auth::AuthProvider>,
     influx_tx: mpsc::Sender<ParsedReading>,
     command_subscribers: Arc<
-        tokio::sync::RwLock<
-            std::collections::HashMap<String, mpsc::UnboundedSender<Packet>>,
-        >,
+        tokio::sync::RwLock<std::collections::HashMap<String, mpsc::UnboundedSender<Packet>>>,
     >,
     stats: ServerStats,
     limits: LimitsConfig,
 ) -> Result<(), String> {
     let mut read_buf = BytesMut::with_capacity(4096);
 
-    let connect =
-        read_connect_packet(&mut stream, &mut read_buf, limits.connection_timeout_secs)
-            .await
-            .map_err(|e| format!("CONNECT: {e}"))?;
+    let connect = read_connect_packet(&mut stream, &mut read_buf, limits.connection_timeout_secs)
+        .await
+        .map_err(|e| format!("CONNECT: {e}"))?;
 
     let device_id = match auth.authenticate(&connect).await {
         Ok(id) => id,
         Err(_) => {
             let username = connect.username.clone().unwrap_or_default();
             let client_id = connect.client_id.clone();
-            let ip = stream.peer_addr().map(|a| a.to_string()).unwrap_or_else(|_| "?".into());
+            let ip = stream
+                .peer_addr()
+                .map(|a| a.to_string())
+                .unwrap_or_else(|_| "?".into());
             warn!("auth failed: user={username:?} client={client_id} ip={ip}");
             stats.record_auth_failure(&username, &client_id, &ip);
             let _ = send_connack(&mut stream, ConnAckCode::BadUsernameOrPassword).await;
@@ -204,11 +246,10 @@ async fn handle_connection(
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<Packet>();
     {
         let mut subs = command_subscribers.write().await;
-        subs.insert(device_id.clone(), cmd_tx);
+        subs.insert(device_id.clone(), cmd_tx.clone());
     }
 
-    let keep_alive =
-        Duration::from_secs(connect.keep_alive as u64 + limits.keep_alive_grace_secs);
+    let keep_alive = Duration::from_secs(connect.keep_alive as u64 + limits.keep_alive_grace_secs);
 
     loop {
         let packet = tokio::select! {
@@ -225,7 +266,10 @@ async fn handle_connection(
             Some(cmd) = cmd_rx.recv() => {
                 let mut out = BytesMut::new();
                 cmd.encode(&mut out);
-                let _ = stream.write_all(&out).await;
+                if let Err(e) = stream.write_all(&out).await {
+                    warn!("downlink write error to {device_id}: {e}");
+                    break;
+                }
                 continue;
             }
         };
@@ -236,20 +280,52 @@ async fn handle_connection(
                     .messages_processed
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
-                if !auth.check_topic_access(&device_id, &publish.topic, false).allowed {
+                if !auth
+                    .check_topic_access(&device_id, &publish.topic, false)
+                    .allowed
+                {
                     if stats.should_log_denial(&device_id, &publish.topic) {
                         warn!("ACL denied PUBLISH from {device_id} to {}", publish.topic);
                     }
                     continue;
                 }
 
-                if publish.topic.contains("/data") || publish.topic.contains("/sys") {
+                if crate::devices::is_device_topic(&publish.topic) {
+                    let ow_id = auth.resolve_ow_id(&device_id);
+                    let adapter = auth.resolve_adapter(&device_id);
+                    let topic = publish.topic.clone();
+                    let now = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
+                    match crate::devices::parse_device_telemetry(
+                        adapter.as_deref(),
+                        &ow_id,
+                        &topic,
+                        &publish.payload,
+                        now,
+                    ) {
+                        Ok(crate::devices::DeviceTelemetryOutcome::Reading(reading)) => {
+                            if influx_tx.send(reading).await.is_err() {
+                                warn!("influx channel closed");
+                                break;
+                            }
+                        }
+                        Ok(crate::devices::DeviceTelemetryOutcome::Ignore) => {}
+                        Err(e) => {
+                            warn!("device parse error from {device_id} topic={topic}: {e}");
+                            stats
+                                .parse_errors
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                } else if publish.topic.contains("/data") || publish.topic.contains("/sys") {
                     let ow_id = auth.resolve_ow_id(&device_id);
                     let _text = String::from_utf8_lossy(&publish.payload).to_string();
                     let topic = publish.topic.clone();
-                    match crate::parser::parse_telemetry(&TelemetryPacket { ow_id, topic: publish.topic, payload: publish.payload }) {
+                    match crate::parser::parse_telemetry(&TelemetryPacket {
+                        ow_id,
+                        topic: publish.topic,
+                        payload: publish.payload,
+                    }) {
                         Ok(reading) => {
-                            // Track firmware + customer from sys/config messages.
                             if topic.contains("/sys/") {
                                 let mut fw = String::new();
                                 let mut customer = String::new();
@@ -260,7 +336,7 @@ async fn handle_connection(
                                         _ => {}
                                     }
                                 }
-                                if !fw.is_empty() {
+                                if !fw.trim().is_empty() {
                                     stats.record_firmware(&device_id, &fw, &customer);
                                 }
                             }
@@ -271,7 +347,9 @@ async fn handle_connection(
                         }
                         Err(e) => {
                             warn!("parse error from {device_id} topic={topic}: {e}");
-                            stats.parse_errors.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            stats
+                                .parse_errors
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         }
                     }
                 }
@@ -289,7 +367,11 @@ async fn handle_connection(
                 let mut codes = Vec::new();
                 for (topic, requested_qos) in &sub.topics {
                     let acl = auth.check_topic_access(&device_id, topic, true);
-                    codes.push(if acl.allowed { *requested_qos & 0x03 } else { 0x80 });
+                    codes.push(if acl.allowed {
+                        *requested_qos & 0x03
+                    } else {
+                        0x80
+                    });
                 }
                 let suback = Packet::SubAck(SubAck {
                     packet_id: sub.packet_id,
@@ -304,6 +386,9 @@ async fn handle_connection(
                 let mut out = BytesMut::new();
                 unsuback.encode(&mut out);
                 let _ = stream.write_all(&out).await;
+            }
+            Packet::PubAck(id) => {
+                debug!("PUBACK packet_id={id} from {device_id}");
             }
             Packet::PingReq => {
                 let mut out = BytesMut::new();
@@ -320,7 +405,12 @@ async fn handle_connection(
 
     {
         let mut subs = command_subscribers.write().await;
-        subs.remove(&device_id);
+        if subs
+            .get(&device_id)
+            .is_some_and(|existing| existing.same_channel(&cmd_tx))
+        {
+            subs.remove(&device_id);
+        }
     }
 
     Ok(())
@@ -352,10 +442,7 @@ async fn read_connect_packet(
     }
 }
 
-async fn send_connack(
-    stream: &mut TcpStream,
-    code: ConnAckCode,
-) -> Result<(), String> {
+async fn send_connack(stream: &mut TcpStream, code: ConnAckCode) -> Result<(), String> {
     let ack = Packet::ConnAck(ConnAck {
         session_present: false,
         return_code: code,
@@ -374,6 +461,18 @@ async fn read_packet(
     timeout_dur: tokio::time::Duration,
 ) -> Result<Option<Packet>, String> {
     loop {
+        if !buf.is_empty() {
+            match Packet::decode(buf) {
+                Ok(Some(p)) => return Ok(Some(p)),
+                Ok(None) => {
+                    if buf.len() > 65536 {
+                        return Err("buffer overflow".into());
+                    }
+                }
+                Err(_) => return Err("decode error".into()),
+            }
+        }
+
         let n = tokio::time::timeout(timeout_dur, stream.read_buf(buf))
             .await
             .map_err(|_| "read timeout".to_string())?
@@ -382,16 +481,143 @@ async fn read_packet(
         if n == 0 {
             return Ok(None);
         }
+    }
+}
 
-        match Packet::decode(buf) {
-            Ok(Some(p)) => return Ok(Some(p)),
-            Ok(None) => {
-                if buf.len() > 65536 {
-                    return Err("buffer overflow".into());
-                }
-                continue;
-            }
-            Err(_) => return Err("decode error".into()),
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_record_firmware_insert_update_and_sanitization() {
+        let stats = ServerStats::new();
+        assert_eq!(stats.firmware_summary(), (vec![], vec![]));
+
+        // Distinct client_ids aggregate accurately
+        stats.record_firmware("P1000001", "v1.0.49-ow", "openwatt");
+        stats.record_firmware("P1000002", "v1.0.49-ow", "openwatt");
+        stats.record_firmware("P1000003", "v1.0.47-ow", "soliseco");
+        // Empty / whitespace customer maps to "unknown"
+        stats.record_firmware("P1000004", "v1.0.47-ow", "   ");
+        stats.record_firmware("P1000005", "v1.0.47-ow", "");
+        // Empty / whitespace client_id or fw_version are ignored
+        stats.record_firmware("", "v1.0.49-ow", "openwatt");
+        stats.record_firmware("   ", "v1.0.49-ow", "openwatt");
+        stats.record_firmware("P1000006", "", "openwatt");
+        stats.record_firmware("P1000006", "   \t\n ", "openwatt");
+
+        let (fw, vendors) = stats.firmware_summary();
+        assert_eq!(fw, vec![("v1.0.47-ow".into(), 3), ("v1.0.49-ow".into(), 2)]);
+        assert_eq!(
+            vendors,
+            vec![
+                ("openwatt".into(), 2),
+                ("unknown".into(), 2),
+                ("soliseco".into(), 1),
+            ]
+        );
+
+        // Re-recording an existing client_id replaces previous entry without double-counting
+        stats.record_firmware("P1000003", "v1.0.49-ow", "openwatt");
+        let (fw, vendors) = stats.firmware_summary();
+        assert_eq!(fw, vec![("v1.0.49-ow".into(), 3), ("v1.0.47-ow".into(), 2)]);
+        assert_eq!(vendors, vec![("openwatt".into(), 3), ("unknown".into(), 2)]);
+    }
+
+    #[test]
+    fn test_record_firmware_utf8_truncation() {
+        let stats = ServerStats::new();
+        // Multi-byte UTF-8 strings longer than 128 chars must truncate on char boundaries without panic
+        let long_fw = "é".repeat(150);
+        let long_cust = "⚡".repeat(200);
+        stats.record_firmware("P1UTF801", &long_fw, &long_cust);
+
+        let (fw, vendors) = stats.firmware_summary();
+        assert_eq!(fw.len(), 1);
+        assert_eq!(fw[0].0.chars().count(), MAX_METADATA_LEN);
+        assert_eq!(fw[0].1, 1);
+        assert_eq!(vendors.len(), 1);
+        assert_eq!(vendors[0].0.chars().count(), MAX_METADATA_LEN);
+        assert_eq!(vendors[0].1, 1);
+    }
+
+    #[test]
+    fn test_firmware_summary_deterministic_tie_breaking() {
+        let stats = ServerStats::new();
+        stats.record_firmware("d1", "v1.0.50", "zeta");
+        stats.record_firmware("d2", "v1.0.48", "alpha");
+        stats.record_firmware("d3", "v1.0.49", "mid");
+        stats.record_firmware("d4", "v1.0.49", "beta");
+        stats.record_firmware("d5", "v1.0.48", "beta");
+
+        let (fw, vendors) = stats.firmware_summary();
+        // Counts: v1.0.48 (2), v1.0.49 (2), v1.0.50 (1) -> ties sorted ascending
+        assert_eq!(
+            fw,
+            vec![
+                ("v1.0.48".into(), 2),
+                ("v1.0.49".into(), 2),
+                ("v1.0.50".into(), 1),
+            ]
+        );
+        // Counts: beta (2), alpha (1), mid (1), zeta (1) -> ties sorted ascending
+        assert_eq!(
+            vendors,
+            vec![
+                ("beta".into(), 2),
+                ("alpha".into(), 1),
+                ("mid".into(), 1),
+                ("zeta".into(), 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_record_firmware_capacity_cap_allows_existing_updates() {
+        let stats = ServerStats::new();
+        for i in 0..MAX_FIRMWARE_ENTRIES {
+            stats.record_firmware(&format!("dev-{i:05}"), "v1.0.0", "openwatt");
         }
+        assert_eq!(stats.firmware.lock().unwrap().len(), MAX_FIRMWARE_ENTRIES);
+
+        // New key beyond capacity is silently dropped
+        stats.record_firmware("dev-overflow", "v9.9.9", "other");
+        assert_eq!(stats.firmware.lock().unwrap().len(), MAX_FIRMWARE_ENTRIES);
+        assert!(!stats.firmware.lock().unwrap().contains_key("dev-overflow"));
+
+        // Existing key update still succeeds at capacity
+        stats.record_firmware("dev-00000", "v2.0.0", "soliseco");
+        assert_eq!(stats.firmware.lock().unwrap().len(), MAX_FIRMWARE_ENTRIES);
+        let (fw, vendors) = stats.firmware_summary();
+        assert_eq!(
+            fw,
+            vec![
+                ("v1.0.0".into(), MAX_FIRMWARE_ENTRIES - 1),
+                ("v2.0.0".into(), 1),
+            ]
+        );
+        assert_eq!(
+            vendors,
+            vec![
+                ("openwatt".into(), MAX_FIRMWARE_ENTRIES - 1),
+                ("soliseco".into(), 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_record_firmware_recovers_from_poisoned_mutex() {
+        let stats = ServerStats::new();
+        let fw_arc = stats.firmware.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = fw_arc.lock().unwrap();
+            panic!("intentional poison");
+        })
+        .join();
+
+        stats.record_firmware("P1POISON", "v1.0.49", "openwatt");
+        let (fw, vendors) = stats.firmware_summary();
+        assert_eq!(fw, vec![("v1.0.49".into(), 1)]);
+        assert_eq!(vendors, vec![("openwatt".into(), 1)]);
     }
 }

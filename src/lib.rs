@@ -1,6 +1,7 @@
-pub mod config;
-pub mod mqtt;
-pub mod auth;
-pub mod parser;
-pub mod influx;
 pub mod api;
+pub mod auth;
+pub mod config;
+pub mod devices;
+pub mod influx;
+pub mod mqtt;
+pub mod parser;

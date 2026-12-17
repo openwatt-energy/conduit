@@ -8,11 +8,27 @@
 <style>
 :root{color-scheme:dark;--bg:hsl(240 10% 3.9%);--fg:hsl(0 0% 98%);--card:hsl(240 3.7% 15.9%);--border:hsl(240 3.7% 15.9%);--muted:hsl(240 5% 64.9%);--muted-bg:hsl(240 3.7% 15.9%);--primary:#a3e635;--primary-fg:#0b0f0e;--indigo:#1c1bb4;--blue:#60a5fa;--green:#4ade80;--amber:#fbbf24;--red:#f87171;--radius:0.625rem;font-family:Inter,ui-sans-serif,system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--fg);margin:0;padding:0}
 body{padding:1.25rem;max-width:1120px;margin:0 auto}
-.header{display:flex;align-items:center;gap:.75rem;margin-bottom:.75rem;padding-bottom:1rem;border-bottom:1px solid var(--border)}
+.banner{border-radius:var(--radius);padding:.65rem .9rem;margin-bottom:.85rem;font-size:.78rem;line-height:1.4;font-weight:500}
+.banner.http-warn{background:rgba(248,113,113,.14);border:1px solid rgba(248,113,113,.55);color:#fecaca}
+.banner.query-warn{background:rgba(251,191,36,.14);border:1px solid rgba(251,191,36,.55);color:#fde68a}
+.header{display:flex;align-items:center;gap:.75rem;margin-bottom:.75rem;padding-bottom:1rem;border-bottom:1px solid var(--border);flex-wrap:wrap}
 .header svg{flex-shrink:0}
 .header h1{margin:0;font-size:1.25rem;font-weight:700;letter-spacing:-.02em;color:var(--fg)}
 .header h1 span{font-weight:400;color:var(--primary)}
-.header .sub{font-size:.75rem;color:var(--muted);margin-left:auto}
+.header .sub{font-size:.75rem;color:var(--muted);margin-left:auto;display:flex;align-items:center;gap:.75rem}
+.auth-bar{background:var(--card);border:1px solid var(--border);border-radius:var(--radius);padding:.75rem .9rem;margin-bottom:1rem}
+.auth-form{display:flex;flex-wrap:wrap;align-items:center;gap:.5rem}
+.auth-form-label{font-size:.75rem;font-weight:600;color:var(--primary);width:100%}
+.auth-input{flex:1;min-width:220px;background:var(--bg);color:var(--fg);border:1px solid hsl(240 5% 28%);border-radius:calc(var(--radius) * .65);padding:.45rem .65rem;font-size:.8rem;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+.auth-input:focus{outline:none;border-color:var(--primary)}
+.btn{background:var(--primary);color:var(--primary-fg);border:1px solid var(--primary);border-radius:calc(var(--radius) * .65);padding:.45rem .9rem;font-size:.75rem;font-weight:600;font-family:inherit;cursor:pointer;transition:opacity .15s}
+.btn:hover{opacity:.9}
+.btn-secondary{background:transparent;color:var(--fg);border:1px solid hsl(240 5% 32%);border-radius:calc(var(--radius) * .65);padding:.3rem .75rem;font-size:.72rem;font-weight:500;font-family:inherit;cursor:pointer}
+.btn-secondary:hover{border-color:var(--red);color:var(--red)}
+.auth-help{font-size:.7rem;color:var(--muted);margin-top:.4rem}
+.auth-status{display:flex;align-items:center;justify-content:space-between;gap:.75rem;font-size:.75rem;color:var(--muted);flex-wrap:wrap}
+.auth-status strong{color:var(--green);font-weight:600}
+.auth-error{margin-top:.5rem;padding:.45rem .65rem;border-radius:calc(var(--radius) * .6);background:rgba(248,113,113,.14);border:1px solid rgba(248,113,113,.45);color:#fecaca;font-size:.74rem}
 .hero{text-align:center;padding:.5rem 0 .25rem}
 .hero svg{display:inline-block}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:.625rem;margin-bottom:1rem}
@@ -45,13 +61,18 @@ body{padding:1.25rem;max-width:1120px;margin:0 auto}
 .fw-group.fw-group-scroll{max-height:260px;overflow-y:auto}
 .fw-group .fw-title{font-size:.6rem;color:var(--muted);text-transform:uppercase;letter-spacing:.08em;font-weight:500;margin-bottom:.4rem}
 .fw-row{display:flex;align-items:center;gap:.5rem;padding:.12rem 0;font-size:.7rem}
-.fw-row .fw-label{flex:0 0 auto;min-width:70px;color:var(--fg);font-family:ui-monospace,monospace}
+.fw-row .fw-label{flex:0 0 auto;min-width:70px;color:var(--fg);font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
 .fw-bar{flex:1;height:6px;background:hsl(240 3.7% 12%);border-radius:3px;overflow:hidden}
 .fw-bar .fw-fill{height:100%;background:var(--primary);border-radius:3px}
 .fw-row .fw-count{flex:0 0 auto;min-width:32px;text-align:right;color:var(--muted);font-variant-numeric:tabular-nums}
+.fw-empty{font-size:.7rem;color:var(--muted)}
 </style>
 </head>
 <body>
+
+<div id="http-warning" class="banner http-warn hidden" role="alert">
+  Warning: Loaded over unencrypted HTTP. Your API token is sent in cleartext — serve this dashboard over HTTPS in production.
+</div>
 
 <header class="header">
   <!-- Header icon: scaled-down hexagon + conduit -->
@@ -88,9 +109,35 @@ body{padding:1.25rem;max-width:1120px;margin:0 auto}
 </div>
 
 <div class="tabs">
-  <button class="tab active" onclick="switchTab('prod')">Production</button>
-  <button class="tab" onclick="switchTab('test')">Test</button>
+  <button type="button" class="tab active" data-tab="prod">Production</button>
+  <button type="button" class="tab" data-tab="test">Test</button>
 </div>
+
+<section class="auth-bar" id="auth-bar" aria-label="Dashboard authentication">
+  <div id="query-token-warning" class="banner query-warn hidden" role="alert">
+    Query-string <code>?token=</code> is disabled (leaks to server logs &amp; browser history). Sign in below and rotate any token placed in a URL.
+  </div>
+  <form id="signin-form" class="auth-form" autocomplete="off">
+    <label for="token-input" class="auth-form-label" id="signin-label">Sign in to Production</label>
+    <input
+      id="token-input"
+      class="auth-input"
+      type="password"
+      autocomplete="off"
+      spellcheck="false"
+      placeholder="Read-only API token (CONDUIT_API_READ_TOKEN)"
+    >
+    <button type="submit" class="btn">Sign In</button>
+    <div class="auth-help">
+      Read-only token stored in <code>sessionStorage</code> for this browser tab only (never <code>localStorage</code> or cookies).
+    </div>
+  </form>
+  <div id="auth-status" class="auth-status hidden">
+    <span id="auth-status-text"></span>
+    <button type="button" id="signout-btn" class="btn-secondary">Sign Out</button>
+  </div>
+  <div id="auth-error" class="auth-error hidden" role="alert"></div>
+</section>
 
 <div id="panel-prod">
   <div class="panel-title">Production — openwatt bucket</div>
@@ -105,17 +152,31 @@ body{padding:1.25rem;max-width:1120px;margin:0 auto}
 <div id="panel-test" class="hidden">
   <div class="panel-title">Test — openwatt_test bucket</div>
   <div class="grid" id="grid-test"></div>
+  <div class="firmware-panel" id="firmware-test"></div>
   <div class="failures hidden" id="failures-test">
     <div class="label" style="margin-bottom:.4rem">Recent Auth Failures</div>
-    <table id="failures-test"></table>
+    <table id="failures-table-test"></table>
   </div>
   <pre class="log" id="log-test"></pre>
 </div>
 
 <script>
-var TOKEN = (location.search.match(/token=([^&]+)/) || [])[1] || 'CHANGE_ME';
-var fmt=function(v){return v!=null?v.toLocaleString():"--";};
-var uptime=function(v){var h=Math.floor(v/3600),m=Math.floor(v%3600/60),s=v%60;return h+":"+String(m).padStart(2,"0")+":"+String(s).padStart(2,"0");};
+(function(){
+"use strict";
+
+var STORAGE_KEYS={prod:"conduit_read_token_prod",test:"conduit_read_token_test"};
+var ENDPOINTS={prod:"/status",test:"/test/status"};
+var FW_ENDPOINTS={prod:"/admin/firmware",test:"/test/admin/firmware"};
+var LABELS={prod:"Production",test:"Test"};
+var POLL_INTERVAL_MS=3000;
+var FW_POLL_INTERVAL_MS=10000;
+
+var fmt=function(v){return v!=null?Number(v).toLocaleString():"--";};
+var uptime=function(v){
+  var n=Math.max(0,Math.floor(Number(v)||0));
+  var h=Math.floor(n/3600),m=Math.floor((n%3600)/60),s=n%60;
+  return h+":"+String(m).padStart(2,"0")+":"+String(s).padStart(2,"0");
+};
 var cards={
   connected_devices:{label:"Connected",cls:function(v){return v>0?"ok":"err";},fmt:fmt},
   messages_processed:{label:"Messages",cls:function(){return"info";},fmt:fmt},
@@ -124,103 +185,558 @@ var cards={
   influx_flushed:{label:"Flushed",cls:function(){return"ok";},fmt:fmt},
   influx_failed:{label:"Failed",cls:function(v){return v===0?"ok":"err";},fmt:fmt},
   registry_entries:{label:"Registry",cls:function(){return"info";},fmt:fmt},
-  uptime_secs:{label:"Uptime",cls:function(){return"ok";},fmt:uptime}};
+  uptime_secs:{label:"Uptime",cls:function(){return"ok";},fmt:uptime}
+};
 var keys=Object.keys(cards);
-var prev={prod:{count:0},test:{count:0}},lines={prod:[],test:[]};
+
+var activeTab="prod";
+var pollTimer=null;
+var activeXhr=null;
+var fwPollTimer=null;
+var activeFwXhr=null;
+var prev={prod:{count:0},test:{count:0}};
+var lines={prod:[],test:[]};
+
+var httpWarningEl=document.getElementById("http-warning");
+var queryWarningEl=document.getElementById("query-token-warning");
+var signinFormEl=document.getElementById("signin-form");
+var signinLabelEl=document.getElementById("signin-label");
+var tokenInputEl=document.getElementById("token-input");
+var authStatusEl=document.getElementById("auth-status");
+var authStatusTextEl=document.getElementById("auth-status-text");
+var signoutBtnEl=document.getElementById("signout-btn");
+var authErrorEl=document.getElementById("auth-error");
+var liveStatusEl=document.getElementById("live-status");
+
+function isCleartextNonLocalhost(protocol,hostname){
+  if(protocol!=="http:")return false;
+  return hostname!=="localhost"&&hostname!=="127.0.0.1"&&hostname!=="[::1]"&&hostname!=="::1";
+}
+
+function getToken(inst){
+  try{
+    var t=sessionStorage.getItem(STORAGE_KEYS[inst]);
+    return t?t.trim():"";
+  }catch(_e){
+    return"";
+  }
+}
+
+function setToken(inst,token){
+  try{
+    sessionStorage.setItem(STORAGE_KEYS[inst],token);
+  }catch(_e){}
+}
+
+function removeToken(inst){
+  try{
+    sessionStorage.removeItem(STORAGE_KEYS[inst]);
+  }catch(_e){}
+}
+
+function showAuthError(msg){
+  if(msg){
+    authErrorEl.textContent=msg;
+    authErrorEl.classList.remove("hidden");
+  }else{
+    authErrorEl.textContent="";
+    authErrorEl.classList.add("hidden");
+  }
+}
+
+function setLiveStatus(connectedCount){
+  if(connectedCount===null){
+    liveStatusEl.replaceChildren();
+    return;
+  }
+  var n=Number(connectedCount)||0;
+  var dot=document.createElement("span");
+  dot.className="status-dot "+(n>0?"online":"offline");
+  liveStatusEl.replaceChildren(dot,document.createTextNode(n+" online"));
+}
 
 function buildGrid(inst){
   var g=document.getElementById("grid-"+inst);
+  if(!g)return;
+  var frag=document.createDocumentFragment();
   for(var i=0;i<keys.length;i++){
-    var k=keys[i],c=cards[k],d=document.createElement("div");
-    d.className="card";d.id="card-"+inst+"-"+k;
-    d.innerHTML='<div class="label">'+c.label+'</div><div class="value">--</div>';
-    g.appendChild(d);
+    var k=keys[i],c=cards[k];
+    var card=document.createElement("div");
+    card.className="card";
+    card.id="card-"+inst+"-"+k;
+    var labelEl=document.createElement("div");
+    labelEl.className="label";
+    labelEl.textContent=c.label;
+    var valEl=document.createElement("div");
+    valEl.className="value";
+    valEl.textContent="--";
+    card.appendChild(labelEl);
+    card.appendChild(valEl);
+    frag.appendChild(card);
   }
+  g.replaceChildren(frag);
 }
-buildGrid("prod");buildGrid("test");
+
+function clearFirmwarePanel(inst){
+  var el=document.getElementById("firmware-"+inst);
+  if(el)el.replaceChildren();
+}
+
+function resetPanel(inst){
+  prev[inst]={count:0};
+  lines[inst]=[];
+  for(var i=0;i<keys.length;i++){
+    var k=keys[i];
+    var card=document.getElementById("card-"+inst+"-"+k);
+    if(!card)continue;
+    card.className="card";
+    var valEl=card.querySelector(".value");
+    if(valEl){
+      valEl.className="value";
+      valEl.textContent="--";
+    }
+  }
+  clearFirmwarePanel(inst);
+  var tbl=document.getElementById("failures-table-"+inst);
+  var box=document.getElementById("failures-"+inst);
+  if(tbl)tbl.replaceChildren();
+  if(box)box.classList.add("hidden");
+  var logEl=document.getElementById("log-"+inst);
+  if(logEl)logEl.replaceChildren();
+  if(inst==="prod")setLiveStatus(null);
+}
+
+function renderLog(inst){
+  var el=document.getElementById("log-"+inst);
+  if(!el)return;
+  var frag=document.createDocumentFragment();
+  for(var i=0;i<lines[inst].length;i++){
+    var item=lines[inst][i];
+    var row=document.createElement("div");
+    var tsSpan=document.createElement("span");
+    tsSpan.className="ts";
+    tsSpan.textContent=item.ts;
+    var msgSpan=document.createElement("span");
+    msgSpan.className=item.level;
+    msgSpan.textContent=item.msg;
+    row.appendChild(tsSpan);
+    row.appendChild(document.createTextNode(" "));
+    row.appendChild(msgSpan);
+    frag.appendChild(row);
+  }
+  el.replaceChildren(frag);
+}
 
 function logLine(inst,level,msg){
   var ts=new Date().toISOString().slice(11,19);
-  lines[inst].unshift('<span class="ts">'+ts+'</span> <span class="'+level+'">'+msg+'</span>');
+  lines[inst].unshift({ts:ts,level:level,msg:String(msg)});
   if(lines[inst].length>40)lines[inst].pop();
-  var el=document.getElementById("log-"+inst);
-  if(el)el.innerHTML=lines[inst].join("\n");
+  renderLog(inst);
 }
 
-function poll(inst,url){
+function stopPolling(){
+  if(pollTimer!==null){
+    clearInterval(pollTimer);
+    pollTimer=null;
+  }
+  if(fwPollTimer!==null){
+    clearInterval(fwPollTimer);
+    fwPollTimer=null;
+  }
+  if(activeXhr){
+    try{activeXhr.abort();}catch(_e){}
+    activeXhr=null;
+  }
+  if(activeFwXhr){
+    try{activeFwXhr.abort();}catch(_e){}
+    activeFwXhr=null;
+  }
+}
+
+function updateAuthUI(inst){
+  var tok=getToken(inst);
+  var envLabel=LABELS[inst]||inst;
+  signinLabelEl.textContent="Sign in to "+envLabel;
+  if(tok){
+    signinFormEl.classList.add("hidden");
+    authStatusEl.classList.remove("hidden");
+    var strong=document.createElement("strong");
+    strong.textContent="Authenticated ("+envLabel+")";
+    authStatusTextEl.replaceChildren(
+      strong,
+      document.createTextNode(" — read token stored in sessionStorage for this tab")
+    );
+  }else{
+    authStatusEl.classList.add("hidden");
+    signinFormEl.classList.remove("hidden");
+  }
+}
+
+function renderFailures(inst,failures){
+  var tbl=document.getElementById("failures-table-"+inst);
+  var box=document.getElementById("failures-"+inst);
+  if(!tbl||!box)return;
+  if(!Array.isArray(failures)||failures.length===0){
+    tbl.replaceChildren();
+    box.classList.add("hidden");
+    return;
+  }
+  box.classList.remove("hidden");
+  var frag=document.createDocumentFragment();
+  var headerRow=document.createElement("tr");
+  var cols=["Time","Username","IP"];
+  for(var h=0;h<cols.length;h++){
+    var th=document.createElement("th");
+    th.textContent=cols[h];
+    headerRow.appendChild(th);
+  }
+  frag.appendChild(headerRow);
+  for(var i=0;i<failures.length;i++){
+    var f=failures[i]||{};
+    var tr=document.createElement("tr");
+    var tdTime=document.createElement("td");
+    tdTime.textContent=typeof f.timestamp==="string"?f.timestamp.slice(11,19):"--";
+    var tdUser=document.createElement("td");
+    tdUser.className="err";
+    tdUser.textContent=f.username!=null?String(f.username):"";
+    var tdIp=document.createElement("td");
+    tdIp.textContent=f.ip!=null?String(f.ip):"";
+    tr.appendChild(tdTime);
+    tr.appendChild(tdUser);
+    tr.appendChild(tdIp);
+    frag.appendChild(tr);
+  }
+  tbl.replaceChildren(frag);
+}
+
+function renderFirmware(inst,d){
+  var el=document.getElementById("firmware-"+inst);
+  if(!el)return;
+  var fw=d&&Array.isArray(d.firmwares)?d.firmwares:[];
+  var ven=d&&Array.isArray(d.vendors)?d.vendors:[];
+  var totalFw=0;
+  for(var i=0;i<fw.length;i++){
+    totalFw+=Math.max(0,Number(fw[i]&&fw[i].count)||0);
+  }
+  var totalVen=0;
+  for(var j=0;j<ven.length;j++){
+    totalVen+=Math.max(0,Number(ven[j]&&ven[j].count)||0);
+  }
+
+  var frag=document.createDocumentFragment();
+
+  var fwGroup=document.createElement("div");
+  fwGroup.className="fw-group fw-group-scroll";
+  var fwTitle=document.createElement("div");
+  fwTitle.className="fw-title";
+  fwTitle.textContent="Firmware Versions";
+  fwGroup.appendChild(fwTitle);
+  if(fw.length===0){
+    var fwEmpty=document.createElement("div");
+    fwEmpty.className="fw-empty";
+    fwEmpty.textContent="No data yet";
+    fwGroup.appendChild(fwEmpty);
+  }else{
+    for(var a=0;a<fw.length;a++){
+      var f=fw[a]||{};
+      var fCount=Math.max(0,Number(f.count)||0);
+      var fPct=totalFw>0?Math.min(100,Math.max(0,Math.round((fCount/totalFw)*100))):0;
+      var fRow=document.createElement("div");
+      fRow.className="fw-row";
+      var fLabel=document.createElement("span");
+      fLabel.className="fw-label";
+      fLabel.textContent=f.version!=null?String(f.version):"";
+      var fBar=document.createElement("span");
+      fBar.className="fw-bar";
+      var fFill=document.createElement("span");
+      fFill.className="fw-fill";
+      fFill.style.width=fPct+"%";
+      fBar.appendChild(fFill);
+      var fCountEl=document.createElement("span");
+      fCountEl.className="fw-count";
+      fCountEl.textContent=String(fCount);
+      fRow.appendChild(fLabel);
+      fRow.appendChild(fBar);
+      fRow.appendChild(fCountEl);
+      fwGroup.appendChild(fRow);
+    }
+  }
+  frag.appendChild(fwGroup);
+
+  var venGroup=document.createElement("div");
+  venGroup.className="fw-group";
+  var venTitle=document.createElement("div");
+  venTitle.className="fw-title";
+  venTitle.textContent="Vendors";
+  venGroup.appendChild(venTitle);
+  if(ven.length===0){
+    var venEmpty=document.createElement("div");
+    venEmpty.className="fw-empty";
+    venEmpty.textContent="No data yet";
+    venGroup.appendChild(venEmpty);
+  }else{
+    for(var b=0;b<ven.length;b++){
+      var v=ven[b]||{};
+      var vendorName=v.vendor!=null?String(v.vendor):"";
+      var vCount=Math.max(0,Number(v.count)||0);
+      var vPct=totalVen>0?Math.min(100,Math.max(0,Math.round((vCount/totalVen)*100))):0;
+      var vRow=document.createElement("div");
+      vRow.className="fw-row";
+      var vLabel=document.createElement("span");
+      vLabel.className="fw-label";
+      vLabel.textContent=vendorName;
+      var vBar=document.createElement("span");
+      vBar.className="fw-bar";
+      var vFill=document.createElement("span");
+      vFill.className="fw-fill";
+      vFill.style.width=vPct+"%";
+      vFill.style.background=(vendorName==="openwatt")?"var(--primary)":"var(--blue)";
+      vBar.appendChild(vFill);
+      var vCountEl=document.createElement("span");
+      vCountEl.className="fw-count";
+      vCountEl.textContent=String(vCount);
+      vRow.appendChild(vLabel);
+      vRow.appendChild(vBar);
+      vRow.appendChild(vCountEl);
+      venGroup.appendChild(vRow);
+    }
+  }
+  frag.appendChild(venGroup);
+
+  el.replaceChildren(frag);
+}
+
+function pollFirmware(inst){
+  if(inst!==activeTab)return;
+  var token=getToken(inst);
+  if(!token){
+    stopPolling();
+    updateAuthUI(inst);
+    return;
+  }
   var x=new XMLHttpRequest();
-  x.open("GET",url,true);
-  x.setRequestHeader("Authorization","Bearer "+TOKEN);
+  activeFwXhr=x;
+  x.open("GET",FW_ENDPOINTS[inst],true);
+  x.setRequestHeader("Authorization","Bearer "+token);
   x.timeout=10000;
   x.onload=function(){
-    if(x.status!==200){logLine(inst,"err",x.status+" "+x.statusText);return}
-    try{var d=JSON.parse(x.responseText);}catch(e){return}
-    if(inst==="prod")document.getElementById("live-status").innerHTML='<span class="status-dot '+(d.connected_devices>0?"online":"offline")+'"></span>'+d.connected_devices+' online';
+    if(activeFwXhr===x)activeFwXhr=null;
+    if(inst!==activeTab)return;
+    if(x.status===401){
+      removeToken(inst);
+      stopPolling();
+      clearFirmwarePanel(inst);
+      if(inst==="prod")setLiveStatus(null);
+      logLine(inst,"err","401 Unauthorized");
+      updateAuthUI(inst);
+      showAuthError("Token rejected or expired (HTTP 401). Please enter a valid read token.");
+      tokenInputEl.focus();
+      return;
+    }
+    if(x.status===403){
+      stopPolling();
+      clearFirmwarePanel(inst);
+      logLine(inst,"err","403 Forbidden");
+      showAuthError("Access forbidden (HTTP 403).");
+      return;
+    }
+    if(x.status!==200){
+      logLine(inst,"err","firmware "+x.status+" "+x.statusText);
+      return;
+    }
+    var d;
+    try{d=JSON.parse(x.responseText);}catch(_e){
+      logLine(inst,"err","invalid firmware JSON response");
+      return;
+    }
+    renderFirmware(inst,d);
+  };
+  x.onerror=function(){
+    if(activeFwXhr===x)activeFwXhr=null;
+    if(inst===activeTab)logLine(inst,"err","firmware network error");
+  };
+  x.ontimeout=function(){
+    if(activeFwXhr===x)activeFwXhr=null;
+    if(inst===activeTab)logLine(inst,"err","firmware request timeout");
+  };
+  x.send();
+}
+
+function poll(inst){
+  if(inst!==activeTab)return;
+  var token=getToken(inst);
+  if(!token){
+    stopPolling();
+    updateAuthUI(inst);
+    return;
+  }
+  var x=new XMLHttpRequest();
+  activeXhr=x;
+  x.open("GET",ENDPOINTS[inst],true);
+  x.setRequestHeader("Authorization","Bearer "+token);
+  x.timeout=10000;
+  x.onload=function(){
+    if(activeXhr===x)activeXhr=null;
+    if(inst!==activeTab)return;
+    if(x.status===401){
+      removeToken(inst);
+      stopPolling();
+      clearFirmwarePanel(inst);
+      if(inst==="prod")setLiveStatus(null);
+      logLine(inst,"err","401 Unauthorized");
+      updateAuthUI(inst);
+      showAuthError("Token rejected or expired (HTTP 401). Please enter a valid read token.");
+      tokenInputEl.focus();
+      return;
+    }
+    if(x.status===403){
+      stopPolling();
+      clearFirmwarePanel(inst);
+      logLine(inst,"err","403 Forbidden");
+      showAuthError("Access forbidden (HTTP 403).");
+      return;
+    }
+    if(x.status!==200){
+      logLine(inst,"err",x.status+" "+x.statusText);
+      return;
+    }
+    var d;
+    try{d=JSON.parse(x.responseText);}catch(_e){
+      logLine(inst,"err","invalid JSON response");
+      return;
+    }
+    showAuthError("");
+    var conn=Number(d.connected_devices)||0;
+    var msgs=Number(d.messages_processed)||0;
+    var flushed=Number(d.influx_flushed)||0;
+    var failed=Number(d.influx_failed)||0;
+    if(inst==="prod")setLiveStatus(conn);
     for(var i=0;i<keys.length;i++){
-      var k=keys[i],v=d[k],c=cards[k],el=document.getElementById("card-"+inst+"-"+k);
+      var k=keys[i],v=Number(d[k])||0,c=cards[k],el=document.getElementById("card-"+inst+"-"+k);
       if(!el)continue;
-      el.querySelector(".value").textContent=c.fmt(v);
-      el.querySelector(".value").className="value "+c.cls(v);
-      el.className="card "+(c.cls(v)==="err"?"alert":c.cls(v)==="ok"?"ok":"");
+      var valEl=el.querySelector(".value");
+      var cls=c.cls(v);
+      if(valEl){
+        valEl.textContent=c.fmt(v);
+        valEl.className="value "+cls;
+      }
+      el.className="card "+(cls==="err"?"alert":cls==="ok"?"ok":"");
     }
-    if(d.messages_processed!==prev[inst].count&&prev[inst].count>0){
-      var delta=d.messages_processed-prev[inst].count;
-      logLine(inst,"ok","+"+delta+" msgs  conn="+d.connected_devices+"  flushed="+d.influx_flushed+"  failed="+d.influx_failed);
+    if(msgs!==prev[inst].count&&prev[inst].count>0){
+      var delta=msgs-prev[inst].count;
+      logLine(inst,"ok","+"+delta+" msgs  conn="+conn+"  flushed="+flushed+"  failed="+failed);
     }
-    prev[inst]={count:d.messages_processed};
-    var failures=d.recent_auth_failures||[],tbl=document.getElementById("failures-table-"+inst),
-      box=document.getElementById("failures-"+inst);
-    if(failures.length){box.classList.remove("hidden");
-      tbl.innerHTML="<tr><th>Time</th><th>Username</th><th>IP</th></tr>"+failures.map(function(f){
-        return "<tr><td>"+f.timestamp.slice(11,19)+"</td><td class=\"err\">"+(f.username||"")+"</td><td>"+f.ip+"</td></tr>";}).join("");}
-    else box.classList.add("hidden");
+    prev[inst]={count:msgs};
+    renderFailures(inst,d.recent_auth_failures);
   };
-  x.onerror=function(){logLine(inst,"err","network error");};
+  x.onerror=function(){
+    if(activeXhr===x)activeXhr=null;
+    if(inst===activeTab)logLine(inst,"err","network error");
+  };
+  x.ontimeout=function(){
+    if(activeXhr===x)activeXhr=null;
+    if(inst===activeTab)logLine(inst,"err","request timeout");
+  };
   x.send();
 }
 
-setInterval(function(){poll("prod","/status");},3000);
-poll("prod","/status");
-setInterval(pollFirmware,10000);
-pollFirmware();
-
-function pollFirmware(){
-  var x=new XMLHttpRequest();
-  x.open("GET","/admin/firmware",true);
-  x.setRequestHeader("Authorization","Bearer "+TOKEN);
-  x.timeout=10000;
-  x.onload=function(){
-    if(x.status!==200)return;
-    var d;try{d=JSON.parse(x.responseText);}catch(e){return}
-    var el=document.getElementById("firmware-prod");
-    if(!el)return;
-    var fw=(d.firmwares||[]),ven=(d.vendors||[]);
-    var totalFw=fw.reduce(function(a,b){return a+b.count;},0);
-    var totalVen=ven.reduce(function(a,b){return a+b.count;},0);
-    var html='<div class="fw-group fw-group-scroll"><div class="fw-title">Firmware Versions</div>';
-    fw.forEach(function(f){
-      var pct=totalFw?Math.round(f.count/totalFw*100):0;
-      html+='<div class="fw-row"><span class="fw-label">'+f.version+'</span><span class="fw-bar"><span class="fw-fill" style="width:'+pct+'%"></span></span><span class="fw-count">'+f.count+'</span></div>';
-    });
-    html+='</div><div class="fw-group"><div class="fw-title">Vendors</div>';
-    ven.forEach(function(v){
-      var pct=totalVen?Math.round(v.count/totalVen*100):0;
-      var color=v.vendor==='openwatt'?'var(--primary)':'var(--blue)';
-      html+='<div class="fw-row"><span class="fw-label">'+v.vendor+'</span><span class="fw-bar"><span class="fw-fill" style="width:'+pct+'%;background:'+color+'"></span></span><span class="fw-count">'+v.count+'</span></div>';
-    });
-    html+='</div>';
-    el.innerHTML=html;
-  };
-  x.onerror=function(){};
-  x.send();
+function startPolling(inst){
+  stopPolling();
+  if(!getToken(inst))return;
+  pollTimer=setInterval(function(){poll(inst);},POLL_INTERVAL_MS);
+  poll(inst);
+  fwPollTimer=setInterval(function(){pollFirmware(inst);},FW_POLL_INTERVAL_MS);
+  pollFirmware(inst);
 }
 
 function switchTab(tab){
-  var tabs=document.querySelectorAll(".tab");
-  for(var i=0;i<tabs.length;i++)tabs[i].classList.toggle("active",tabs[i].textContent.toLowerCase().indexOf(tab)>-1);
+  if(tab!=="prod"&&tab!=="test")return;
+  activeTab=tab;
+  stopPolling();
+  var tabButtons=document.querySelectorAll(".tab");
+  for(var i=0;i<tabButtons.length;i++){
+    tabButtons[i].classList.toggle("active",tabButtons[i].getAttribute("data-tab")===tab);
+  }
   document.getElementById("panel-prod").classList.toggle("hidden",tab!=="prod");
   document.getElementById("panel-test").classList.toggle("hidden",tab!=="test");
+  showAuthError("");
+  updateAuthUI(tab);
+  if(getToken(tab)){
+    startPolling(tab);
+  }
 }
+
+function handleSignOut(){
+  stopPolling();
+  removeToken("prod");
+  removeToken("test");
+  resetPanel("prod");
+  resetPanel("test");
+  showAuthError("");
+  updateAuthUI(activeTab);
+  tokenInputEl.value="";
+  tokenInputEl.focus();
+}
+
+signinFormEl.addEventListener("submit",function(ev){
+  ev.preventDefault();
+  var raw=tokenInputEl.value.trim();
+  if(!raw){
+    showAuthError("Please enter a non-empty read-only API token.");
+    tokenInputEl.focus();
+    return;
+  }
+  setToken(activeTab,raw);
+  tokenInputEl.value="";
+  showAuthError("");
+  updateAuthUI(activeTab);
+  startPolling(activeTab);
+});
+
+signoutBtnEl.addEventListener("click",handleSignOut);
+
+var tabEls=document.querySelectorAll(".tab");
+for(var t=0;t<tabEls.length;t++){
+  (function(btn){
+    btn.addEventListener("click",function(){
+      switchTab(btn.getAttribute("data-tab"));
+    });
+  })(tabEls[t]);
+}
+
+buildGrid("prod");
+buildGrid("test");
+
+if(isCleartextNonLocalhost(location.protocol,location.hostname)){
+  httpWarningEl.classList.remove("hidden");
+}
+
+// Never authenticate from ?token= query string; warn operator if present
+try{
+  if(new URLSearchParams(location.search).has("token")){
+    queryWarningEl.classList.remove("hidden");
+  }
+}catch(_e){}
+
+// Optional #token= hash fragment import + immediate strip from URL/history
+if(location.hash&&location.hash.length>1){
+  try{
+    var hashParams=new URLSearchParams(location.hash.slice(1));
+    if(hashParams.has("token")){
+      var hashToken=(hashParams.get("token")||"").trim();
+      history.replaceState(null,"",location.pathname);
+      if(hashToken){
+        setToken("prod",hashToken);
+      }
+    }
+  }catch(_e){}
+}
+
+updateAuthUI(activeTab);
+if(getToken(activeTab)){
+  startPolling(activeTab);
+}
+})();
 </script>
 </body>
 </html>

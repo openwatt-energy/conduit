@@ -14,9 +14,13 @@ pub struct TelemetryPacket {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ParsedReading {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measurement: Option<String>,
     pub ow_id: String,
     pub device_type: String,
     pub sn_or_mac: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<(String, String)>,
     pub fields: Vec<(String, FieldValue)>,
     pub timestamp_ns: i64,
 }
@@ -29,16 +33,40 @@ pub enum FieldValue {
     Boolean(bool),
 }
 
+fn escape_lp_tag(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            ',' | '=' | ' ' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            '\n' | '\r' | '\0' => {}
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 impl ParsedReading {
-    pub fn to_line_protocol(&self, measurement: &str) -> String {
+    pub fn to_line_protocol(&self, default_measurement: &str) -> String {
         let mut s = String::new();
+        let measurement = self.measurement.as_deref().unwrap_or(default_measurement);
 
         s.push_str(measurement);
         s.push_str(",ow_id=");
-        s.push_str(&self.ow_id);
+        s.push_str(&escape_lp_tag(&self.ow_id));
         if !self.device_type.is_empty() {
             s.push_str(",device_type=");
-            s.push_str(&self.device_type);
+            s.push_str(&escape_lp_tag(&self.device_type));
+        }
+        for (k, v) in &self.tags {
+            if !k.is_empty() && !v.is_empty() {
+                s.push(',');
+                s.push_str(&escape_lp_tag(k));
+                s.push('=');
+                s.push_str(&escape_lp_tag(v));
+            }
         }
 
         s.push(' ');
@@ -104,7 +132,16 @@ pub fn parse_telemetry(packet: &TelemetryPacket) -> Result<ParsedReading, String
     let topic = &packet.topic;
     let now = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
 
-    if topic.contains("/data") || topic.contains("/sys") || topic.contains("/firmware") || topic.contains("/identification") || topic.contains("/equipment_id") || topic.contains("/ip_address") || topic.contains("/wifi_rssi") || topic.contains("/mac") || topic.contains("/p1_version") {
+    if topic.contains("/data")
+        || topic.contains("/sys")
+        || topic.contains("/firmware")
+        || topic.contains("/identification")
+        || topic.contains("/equipment_id")
+        || topic.contains("/ip_address")
+        || topic.contains("/wifi_rssi")
+        || topic.contains("/mac")
+        || topic.contains("/p1_version")
+    {
         let text = String::from_utf8_lossy(&packet.payload).to_string();
         let t = topic.trim_start_matches('/');
 

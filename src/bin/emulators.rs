@@ -1,5 +1,5 @@
-use conduitd::mqtt::protocol::*;
 use bytes::BytesMut;
+use conduitd::mqtt::protocol::*;
 use std::env;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -31,8 +31,6 @@ async fn mqtt_connect(
         .map_err(|e| format!("connect: {e}"))?;
 
     let connect = Packet::Connect(Connect {
-        protocol_name: Some("MQTT".into()),
-        protocol_level: 4,
         client_id: client_id.to_string(),
         clean_session: true,
         keep_alive: 30,
@@ -43,10 +41,13 @@ async fn mqtt_connect(
 
     let mut buf = BytesMut::new();
     connect.encode(&mut buf);
-    stream.write_all(&buf).await.map_err(|e| format!("write: {e}"))?;
+    stream
+        .write_all(&buf)
+        .await
+        .map_err(|e| format!("write: {e}"))?;
 
     let mut read_buf = BytesMut::with_capacity(256);
-loop {
+    loop {
         let n = stream
             .read_buf(&mut read_buf)
             .await
@@ -118,7 +119,10 @@ async fn run_p1m5() -> Result<(), Box<dyn std::error::Error>> {
         let telegram = build_dsmr_telegram(&sn);
         let topic = format!("P1M5/{sn}/data/readings");
         send_publish(&mut stream, &topic, telegram.as_bytes(), 0).await?;
-        println!("PUBLISH {topic} ({telegram_len} bytes)", telegram_len = telegram.len());
+        println!(
+            "PUBLISH {topic} ({telegram_len} bytes)",
+            telegram_len = telegram.len()
+        );
     }
 }
 
@@ -173,12 +177,8 @@ async fn run_smart_stuff() -> Result<(), Box<dyn std::error::Error>> {
 
 async fn run_load() -> Result<(), Box<dyn std::error::Error>> {
     let addr = env_or("CONDUIT_BROKER", "127.0.0.1:1883");
-    let num_clients: usize = env_or("CONDUIT_NUM_CLIENTS", "100")
-        .parse()
-        .unwrap_or(100);
-    let rate_hz: f64 = env_or("CONDUIT_RATE_HZ", "1.0")
-        .parse()
-        .unwrap_or(1.0);
+    let num_clients: usize = env_or("CONDUIT_NUM_CLIENTS", "100").parse().unwrap_or(100);
+    let rate_hz: f64 = env_or("CONDUIT_RATE_HZ", "1.0").parse().unwrap_or(1.0);
     let salt = env_or("CONDUIT_SALT", "test_salt");
 
     println!("starting {num_clients} clients at {rate_hz} Hz to {addr}");
@@ -197,8 +197,7 @@ async fn run_load() -> Result<(), Box<dyn std::error::Error>> {
                 format!("{}{}", salt, client_id),
             );
 
-            let mut stream = match mqtt_connect(&addr, &client_id, &client_id, &password).await
-            {
+            let mut stream = match mqtt_connect(&addr, &client_id, &client_id, &password).await {
                 Ok(s) => s,
                 Err(e) => {
                     eprintln!("[{client_id}] connect failed: {e}");
@@ -248,8 +247,6 @@ async fn run_auth_negative() -> Result<(), Box<dyn std::error::Error>> {
     println!("2. missing username...");
     let mut stream = TcpStream::connect(&addr).await?;
     let connect = Packet::Connect(Connect {
-        protocol_name: Some("MQTT".into()),
-        protocol_level: 4,
         client_id: "no_user".into(),
         clean_session: true,
         keep_alive: 30,
@@ -263,7 +260,9 @@ async fn run_auth_negative() -> Result<(), Box<dyn std::error::Error>> {
     let mut read_buf = BytesMut::with_capacity(256);
     loop {
         stream.read_buf(&mut read_buf).await?;
-        if let Some(Packet::ConnAck(ack)) = Packet::decode(&mut read_buf).map_err(|e| e.to_string())? {
+        if let Some(Packet::ConnAck(ack)) =
+            Packet::decode(&mut read_buf).map_err(|e| e.to_string())?
+        {
             if ack.return_code != ConnAckCode::Accepted {
                 println!("   OK: rejected ({:?})", ack.return_code);
             } else {
@@ -280,8 +279,7 @@ async fn run_auth_negative() -> Result<(), Box<dyn std::error::Error>> {
         &base64::engine::general_purpose::STANDARD,
         format!("{salt}P1M5_AUTHNEG"),
     );
-    let mut stream = match mqtt_connect(&addr, "P1M5_AUTHNEG", "P1M5_AUTHNEG", &password).await
-    {
+    let mut stream = match mqtt_connect(&addr, "P1M5_AUTHNEG", "P1M5_AUTHNEG", &password).await {
         Ok(s) => s,
         Err(e) => {
             println!("   SKIP: connect failed: {e}");

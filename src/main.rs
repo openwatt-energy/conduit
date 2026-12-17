@@ -9,10 +9,7 @@ use tracing::info;
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
-        .with_env_filter(
-            std::env::var("RUST_LOG")
-                .unwrap_or_else(|_| "conduitd=info".into()),
-        )
+        .with_env_filter(std::env::var("RUST_LOG").unwrap_or_else(|_| "conduitd=info".into()))
         .init();
 
     let config = config::Config::from_env()?;
@@ -59,10 +56,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let addr = config.tls_listener.addr;
 
         tokio::spawn(async move {
-            if let Err(e) = mqtt::server::run_tcp_listener(
-                addr, auth, influx_tx, cmd_subs, stats, limits,
-            )
-            .await
+            if let Err(e) =
+                mqtt::server::run_tcp_listener(addr, auth, influx_tx, cmd_subs, stats, limits).await
             {
                 tracing::error!("MQTT listener error: {e}");
             }
@@ -79,14 +74,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let addr = plain.addr;
 
         tokio::spawn(async move {
-            if let Err(e) = mqtt::server::run_tcp_listener(
-                addr, auth, influx_tx, cmd_subs, stats, limits,
-            )
-            .await
+            if let Err(e) =
+                mqtt::server::run_tcp_listener(addr, auth, influx_tx, cmd_subs, stats, limits).await
             {
                 tracing::error!("plain MQTT listener error: {e}");
             }
         });
+    }
+
+    // HTTP API token diagnostics (never log token values or prefixes)
+    if config.api.admin_token.is_empty() {
+        tracing::warn!(
+            "CONDUIT_API_ADMIN_TOKEN is unset or empty; admin/write endpoints will fail closed (401)"
+        );
+    }
+    if !config.api.admin_token.is_empty()
+        && auth::constant_time_eq(
+            config.api.admin_token.as_bytes(),
+            config.api.read_token.as_bytes(),
+        )
+    {
+        tracing::warn!(
+            "CONDUIT_API_READ_TOKEN equals CONDUIT_API_ADMIN_TOKEN; read/write separation is disabled"
+        );
+    }
+    if !config.api.read_token.is_empty() {
+        info!("API read-only token configured");
     }
 
     // HTTP API
@@ -98,6 +111,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         command_subs: command_subscribers,
         registry_config: config.registry,
         admin_token: config.api.admin_token,
+        read_token: config.api.read_token,
+        limits: config.limits,
         uptime: std::time::Instant::now(),
         tls_enabled: true,
         plain_enabled: config.plain_listener.is_some(),
@@ -111,10 +126,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-async fn load_registry(
-    config: &config::RegistryConfig,
-    auth: &auth::CompositeAuth,
-) {
+async fn load_registry(config: &config::RegistryConfig, auth: &auth::CompositeAuth) {
     let client = reqwest::Client::new();
     match client
         .get(&config.url)
@@ -124,9 +136,15 @@ async fn load_registry(
     {
         Ok(resp) if resp.status().is_success() => {
             if let Ok(json) = resp.json::<serde_json::Value>().await {
-                let entries = parse_registry_json(&json);
-                info!("loaded {} devices from registry", entries.len());
-                auth.update_registry(entries);
+                match auth::registry::parse_registry_json(&json) {
+                    Ok(entries) => {
+                        info!("loaded {} devices from registry", entries.len());
+                        auth.update_registry(entries);
+                    }
+                    Err(e) => {
+                        tracing::warn!("registry JSON invalid: {e}");
+                    }
+                }
             }
         }
         Ok(resp) => {
@@ -136,28 +154,4 @@ async fn load_registry(
             tracing::warn!("registry fetch failed: {e}");
         }
     }
-}
-
-fn parse_registry_json(json: &serde_json::Value) -> Vec<auth::registry::DeviceEntry> {
-    let arr = match json {
-        serde_json::Value::Array(a) => a,
-        _ => {
-            if let Some(a) = json.get("devices").and_then(|v| v.as_array()) {
-                a
-            } else {
-                return Vec::new();
-            }
-        }
-    };
-
-    arr.iter()
-        .filter_map(|v| {
-            let dongle = v.get("dongle")?.as_str()?.to_string();
-            let auth_val = v.get("auth")?.as_str()?.to_string();
-            Some(auth::registry::DeviceEntry {
-                dongle,
-                auth: auth_val,
-            })
-        })
-        .collect()
 }
