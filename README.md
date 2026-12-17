@@ -118,6 +118,7 @@ Key env vars (see `.env.example` for the full list):
 | `CONDUIT_API_READ_TOKEN` | Optional read-only Bearer token (`GET /status`, `/metrics`, `/admin/clients`, `/admin/firmware`; `403` on write routes). Must differ from `CONDUIT_API_ADMIN_TOKEN` |
 | `CONDUIT_REGISTRY_URL` | Backend API for device registry |
 | `CONDUIT_REGISTRY_API_KEY` | Registry API authentication key |
+| `CONDUIT_STATIC_DEVICES_FILE` | Optional path to a runtime 1st-gen static devices JSON file (overrides embedded `configs/be-devices.json`; fails closed on startup if set and missing, unreadable, or invalid JSON) |
 
 ---
 
@@ -127,7 +128,7 @@ Key env vars (see `.env.example` for the full list):
 |---|---|
 | `configs/p1m5.json` | P1M5 field mappings |
 | `configs/smartstuff.json` | SmartStuff field mappings |
-| `configs/be-devices.json` | 1st-gen device auth (example) |
+| `configs/be-devices.json` | 1st-gen device auth (example; override at runtime via `CONDUIT_STATIC_DEVICES_FILE`) |
 | `src/auth/` | Authentication providers (`static`, SHA256, `token_v1`) |
 | `src/devices/` | Modular `DeviceAdapter` implementations (e.g. `shelly_gen2`) |
 | `src/parser/` | Telemetry parsers |

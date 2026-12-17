@@ -46,6 +46,18 @@ DOCKERFILE
 
 # ── Restart ─────────────────────────────────────────────────────
 echo "[3/3] Restarting..."
+EXTRA_DOCKER_ARGS=()
+if [ -n "${CONDUIT_STATIC_DEVICES_FILE:-}" ]; then
+    [ -f "$CONDUIT_STATIC_DEVICES_FILE" ] || {
+        echo "ERROR: static devices file not found: $CONDUIT_STATIC_DEVICES_FILE"
+        exit 1
+    }
+    EXTRA_DOCKER_ARGS+=(
+        -v "${CONDUIT_STATIC_DEVICES_FILE}:${CONDUIT_STATIC_DEVICES_FILE}:ro"
+        -e "CONDUIT_STATIC_DEVICES_FILE=${CONDUIT_STATIC_DEVICES_FILE}"
+    )
+fi
+
 sudo docker rm -f "$NAME" 2>/dev/null || true
 sudo docker run -d \
     --name "$NAME" --restart unless-stopped \
@@ -59,6 +71,7 @@ sudo docker run -d \
     -e CONDUIT_INFLUX_BUCKET="$CONDUIT_INFLUX_BUCKET" -e CONDUIT_INFLUX_TOKEN="$CONDUIT_INFLUX_TOKEN" \
     -e CONDUIT_REGISTRY_URL="$CONDUIT_REGISTRY_URL" -e CONDUIT_REGISTRY_RELOAD_SECS="$CONDUIT_REGISTRY_RELOAD_SECS" \
     -e CONDUIT_REGISTRY_API_KEY="$CONDUIT_REGISTRY_API_KEY" -e CONDUIT_AUTH_SALT="$CONDUIT_AUTH_SALT" \
+    "${EXTRA_DOCKER_ARGS[@]}" \
     "conduitd:${ENV}"
 sudo docker restart conduit-tls 2>/dev/null || true
 

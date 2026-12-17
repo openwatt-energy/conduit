@@ -259,10 +259,19 @@ pub struct CompositeAuth {
 
 impl CompositeAuth {
     pub fn new(salt: String) -> Self {
+        Self::with_static_devices(salt, StaticDeviceAuth::from_embedded())
+    }
+
+    pub fn with_static_devices(salt: String, static_devices: StaticDeviceAuth) -> Self {
         Self {
             password: PasswordAuth::new(salt),
-            static_devices: StaticDeviceAuth::from_embedded(),
+            static_devices,
         }
+    }
+
+    pub fn from_env(salt: String) -> Result<Self, String> {
+        let static_devices = StaticDeviceAuth::from_env_or_embedded()?;
+        Ok(Self::with_static_devices(salt, static_devices))
     }
 
     pub fn update_registry(&self, entries: Vec<registry::DeviceEntry>) {
@@ -559,5 +568,33 @@ mod tests {
 
         assert_eq!(auth.resolve_ow_id("P1855EA8"), "ow_d4d4da855ea8");
         assert_eq!(auth.resolve_ow_id("P1000000"), "p1m5_p1000000");
+    }
+
+    #[tokio::test]
+    async fn test_composite_auth_with_custom_static_devices_and_env_fail_closed() {
+        let static_devices = StaticDeviceAuth::from_json_str(
+            r#"{"password": "custom-pw", "devices": ["AA00BB11CC22"]}"#,
+        )
+        .unwrap();
+        let auth = CompositeAuth::with_static_devices("test-salt".into(), static_devices);
+        assert!(auth.has_static_device("AA00BB11CC22"));
+        assert!(!auth.has_static_device("34B7DA9882EF"));
+
+        let ok = auth
+            .authenticate(&connect_pkt("AA00BB11CC22", "AA00BB11CC22", b"custom-pw"))
+            .await;
+        assert_eq!(ok.unwrap(), "AA00BB11CC22");
+
+        let prev = std::env::var_os("CONDUIT_STATIC_DEVICES_FILE");
+        std::env::set_var(
+            "CONDUIT_STATIC_DEVICES_FILE",
+            "/nonexistent/missing-be-devices.json",
+        );
+        let res = CompositeAuth::from_env("test-salt".into());
+        match prev {
+            Some(v) => std::env::set_var("CONDUIT_STATIC_DEVICES_FILE", v),
+            None => std::env::remove_var("CONDUIT_STATIC_DEVICES_FILE"),
+        }
+        assert!(res.is_err());
     }
 }
