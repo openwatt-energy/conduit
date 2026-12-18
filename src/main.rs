@@ -15,13 +15,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config = config::Config::from_env()?;
     info!("ow-mqtt v{} starting", env!("CARGO_PKG_VERSION"));
 
-    let auth = match auth::CompositeAuth::from_env(config.auth.salt.clone()) {
+    let auth = match auth::CompositeAuth::from_config(&config.auth) {
         Ok(auth) => Arc::new(auth),
         Err(e) => {
             tracing::error!("failed to load static device credentials: {e}");
             return Err(e.into());
         }
     };
+    if config.auth.legacy_salt.is_some() {
+        info!("dual-SALT authentication enabled (CONDUIT_AUTH_SALT_LEGACY configured)");
+    }
+    if !config.auth.allow_unregistered_fallback {
+        info!("unregistered P1 fallback disabled (CONDUIT_ALLOW_UNREGISTERED_FALLBACK=false)");
+    }
 
     // Load initial registry from openwatt.eu if URL is configured
     if !config.registry.url.is_empty() {
@@ -39,7 +45,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    let influx = influx::writer::InfluxWriter::new(config.influx.clone());
+    if let Some(ref ca_cert) = config.influx.ca_cert {
+        info!("InfluxDB TLS CA pinning enabled ({})", ca_cert.display());
+    }
+    let influx = match influx::writer::InfluxWriter::try_new(config.influx.clone()) {
+        Ok(writer) => writer,
+        Err(e) => {
+            tracing::error!("failed to initialize InfluxDB writer: {e}");
+            return Err(e.into());
+        }
+    };
 
     let command_subscribers: Arc<
         tokio::sync::RwLock<

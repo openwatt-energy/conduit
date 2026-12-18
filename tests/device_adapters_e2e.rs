@@ -811,6 +811,7 @@ async fn e2e_influx_writer_writes_device_telemetry_and_p1_dongles_without_regres
         token: "test-influx-token".into(),
         org: "OpenWatt".into(),
         bucket: "openwatt_test".into(),
+        ca_cert: None,
         batch_size: 2,
         flush_interval_ms: 50,
         max_queue_points: 1000,

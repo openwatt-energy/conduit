@@ -1,0 +1,12 @@
+FROM python:3.12-slim
+
+ENV PYTHONUNBUFFERED=1
+
+COPY scripts/conduit-metrics.py /metrics.py
+
+RUN useradd --no-create-home --uid 10001 --shell /usr/sbin/nologin metrics \
+    && chown metrics:metrics /metrics.py
+
+USER metrics
+
+CMD ["python3", "/metrics.py"]

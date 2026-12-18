@@ -24,6 +24,8 @@ pub struct ListenerConfig {
 #[derive(Clone, Debug)]
 pub struct AuthConfig {
     pub salt: String,
+    pub legacy_salt: Option<String>,
+    pub allow_unregistered_fallback: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -32,6 +34,7 @@ pub struct InfluxConfig {
     pub token: String,
     pub org: String,
     pub bucket: String,
+    pub ca_cert: Option<PathBuf>,
     pub batch_size: usize,
     pub flush_interval_ms: u64,
     pub max_queue_points: usize,
@@ -98,12 +101,15 @@ impl Config {
             plain_listener,
             auth: AuthConfig {
                 salt: env_str("CONDUIT_AUTH_SALT", ""),
+                legacy_salt: env_opt("CONDUIT_AUTH_SALT_LEGACY"),
+                allow_unregistered_fallback: env_bool("CONDUIT_ALLOW_UNREGISTERED_FALLBACK", true),
             },
             influx: InfluxConfig {
                 url: env_str("CONDUIT_INFLUX_URL", ""),
                 token: env_str("CONDUIT_INFLUX_TOKEN", ""),
                 org: env_str("CONDUIT_INFLUX_ORG", ""),
                 bucket: env_str("CONDUIT_INFLUX_BUCKET", "openwatt_test"),
+                ca_cert: env_opt("CONDUIT_INFLUX_CA_CERT").map(PathBuf::from),
                 batch_size: env_usize("CONDUIT_INFLUX_BATCH_SIZE", 5000),
                 flush_interval_ms: env_u64("CONDUIT_INFLUX_FLUSH_MS", 500),
                 max_queue_points: env_usize("CONDUIT_INFLUX_MAX_QUEUE", 500_000),
@@ -143,9 +149,17 @@ fn env_opt(key: &str) -> Option<String> {
 }
 
 fn env_bool(key: &str, default: bool) -> bool {
-    std::env::var(key)
-        .map(|v| v == "1" || v.to_lowercase() == "true")
-        .unwrap_or(default)
+    match std::env::var(key) {
+        Ok(v) => {
+            let trimmed = v.trim();
+            if trimmed.is_empty() {
+                default
+            } else {
+                trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
+            }
+        }
+        Err(_) => default,
+    }
 }
 
 fn env_usize(key: &str, default: usize) -> usize {
@@ -206,6 +220,55 @@ mod tests {
         match prev_read {
             Some(v) => std::env::set_var("CONDUIT_API_READ_TOKEN", v),
             None => std::env::remove_var("CONDUIT_API_READ_TOKEN"),
+        }
+    }
+
+    #[test]
+    fn test_config_from_env_dual_salt_fallback_and_ca_cert() {
+        let prev_legacy = std::env::var_os("CONDUIT_AUTH_SALT_LEGACY");
+        let prev_fallback = std::env::var_os("CONDUIT_ALLOW_UNREGISTERED_FALLBACK");
+        let prev_ca = std::env::var_os("CONDUIT_INFLUX_CA_CERT");
+
+        std::env::remove_var("CONDUIT_AUTH_SALT_LEGACY");
+        std::env::remove_var("CONDUIT_ALLOW_UNREGISTERED_FALLBACK");
+        std::env::remove_var("CONDUIT_INFLUX_CA_CERT");
+        let cfg_default = Config::from_env().expect("Config::from_env default");
+        assert!(cfg_default.auth.legacy_salt.is_none());
+        assert!(cfg_default.auth.allow_unregistered_fallback);
+        assert!(cfg_default.influx.ca_cert.is_none());
+
+        std::env::set_var("CONDUIT_AUTH_SALT_LEGACY", "old-salt");
+        std::env::set_var("CONDUIT_ALLOW_UNREGISTERED_FALLBACK", "false");
+        std::env::set_var("CONDUIT_INFLUX_CA_CERT", "/etc/conduit/influx-ca.pem");
+        let cfg_set = Config::from_env().expect("Config::from_env set");
+        assert_eq!(cfg_set.auth.legacy_salt.as_deref(), Some("old-salt"));
+        assert!(!cfg_set.auth.allow_unregistered_fallback);
+        assert_eq!(
+            cfg_set.influx.ca_cert,
+            Some(PathBuf::from("/etc/conduit/influx-ca.pem"))
+        );
+
+        std::env::set_var("CONDUIT_AUTH_SALT_LEGACY", "");
+        std::env::set_var("CONDUIT_ALLOW_UNREGISTERED_FALLBACK", "0");
+        let cfg_zero = Config::from_env().expect("Config::from_env zero");
+        assert!(cfg_zero.auth.legacy_salt.is_none());
+        assert!(!cfg_zero.auth.allow_unregistered_fallback);
+
+        std::env::set_var("CONDUIT_ALLOW_UNREGISTERED_FALLBACK", "");
+        let cfg_empty_fb = Config::from_env().expect("Config::from_env empty fallback");
+        assert!(cfg_empty_fb.auth.allow_unregistered_fallback);
+
+        match prev_legacy {
+            Some(v) => std::env::set_var("CONDUIT_AUTH_SALT_LEGACY", v),
+            None => std::env::remove_var("CONDUIT_AUTH_SALT_LEGACY"),
+        }
+        match prev_fallback {
+            Some(v) => std::env::set_var("CONDUIT_ALLOW_UNREGISTERED_FALLBACK", v),
+            None => std::env::remove_var("CONDUIT_ALLOW_UNREGISTERED_FALLBACK"),
+        }
+        match prev_ca {
+            Some(v) => std::env::set_var("CONDUIT_INFLUX_CA_CERT", v),
+            None => std::env::remove_var("CONDUIT_INFLUX_CA_CERT"),
         }
     }
 }
