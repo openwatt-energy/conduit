@@ -106,14 +106,39 @@ impl std::fmt::Display for AuthError {
 
 pub struct PasswordAuth {
     salt: String,
+    legacy_salt: Option<String>,
+    allow_unregistered_fallback: bool,
     registry: std::sync::RwLock<Vec<registry::DeviceEntry>>,
+    legacy_salt_auths: std::sync::atomic::AtomicUsize,
+    legacy_salt_devices: std::sync::RwLock<std::collections::HashSet<String>>,
+    unregistered_fallback_auths: std::sync::atomic::AtomicUsize,
+}
+
+enum SaltMatch {
+    Primary,
+    Legacy,
+    None,
 }
 
 impl PasswordAuth {
     pub fn new(salt: String) -> Self {
+        Self::with_options(salt, None, true)
+    }
+
+    pub fn with_options(
+        salt: String,
+        legacy_salt: Option<String>,
+        allow_unregistered_fallback: bool,
+    ) -> Self {
+        let legacy_salt = legacy_salt.filter(|s| !s.is_empty());
         Self {
             salt,
+            legacy_salt,
+            allow_unregistered_fallback,
             registry: std::sync::RwLock::new(Vec::new()),
+            legacy_salt_auths: std::sync::atomic::AtomicUsize::new(0),
+            legacy_salt_devices: std::sync::RwLock::new(std::collections::HashSet::new()),
+            unregistered_fallback_auths: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -125,13 +150,52 @@ impl PasswordAuth {
         self.registry.read().unwrap().clone()
     }
 
-    fn verify_password(&self, device_id: &str, password: &[u8]) -> bool {
+    pub fn legacy_salt_auths(&self) -> usize {
+        self.legacy_salt_auths
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn legacy_salt_devices_count(&self) -> usize {
+        self.legacy_salt_devices.read().unwrap().len()
+    }
+
+    pub fn unregistered_fallback_auths(&self) -> usize {
+        self.unregistered_fallback_auths
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn allow_unregistered_fallback(&self) -> bool {
+        self.allow_unregistered_fallback
+    }
+
+    fn verify_password_with_salt(salt: &str, device_id: &str, password: &[u8]) -> bool {
         use sha2::{Digest, Sha256};
         let mut hasher = Sha256::new();
-        hasher.update(format!("{}{}", self.salt, device_id));
+        hasher.update(format!("{salt}{device_id}"));
         let hash = hasher.finalize();
         let expected = base64::engine::general_purpose::STANDARD.encode(&hash[..10]);
         constant_time_eq(expected.as_bytes(), password)
+    }
+
+    fn verify_password(&self, device_id: &str, password: &[u8]) -> SaltMatch {
+        if Self::verify_password_with_salt(&self.salt, device_id, password) {
+            return SaltMatch::Primary;
+        }
+        if let Some(ref legacy) = self.legacy_salt {
+            if Self::verify_password_with_salt(legacy, device_id, password) {
+                return SaltMatch::Legacy;
+            }
+        }
+        SaltMatch::None
+    }
+
+    fn record_legacy_salt_auth(&self, username: &str) {
+        self.legacy_salt_auths
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.legacy_salt_devices
+            .write()
+            .unwrap()
+            .insert(username.to_string());
     }
 }
 
@@ -154,10 +218,15 @@ impl AuthProvider for PasswordAuth {
 
         match entry {
             Some(entry) if entry.auth == "openwatt_salt_v1" => {
-                if self.verify_password(username, password) {
-                    return Ok(username.clone());
+                match self.verify_password(username, password) {
+                    SaltMatch::Primary => return Ok(username.clone()),
+                    SaltMatch::Legacy => {
+                        self.record_legacy_salt_auth(username);
+                        warn!("device authenticated with legacy SALT: {username}");
+                        return Ok(username.clone());
+                    }
+                    SaltMatch::None => return Err(AuthError::InvalidCredentials),
                 }
-                return Err(AuthError::InvalidCredentials);
             }
             Some(entry) if entry.auth == "token_v1" => {
                 if !crate::devices::is_device_client(username) {
@@ -174,12 +243,31 @@ impl AuthProvider for PasswordAuth {
                 return Err(AuthError::InvalidCredentials);
             }
             None => {
+                if !self.allow_unregistered_fallback {
+                    return Err(AuthError::UnknownDevice);
+                }
                 // Fallback: device not in registry — verify password anyway.
                 // Genuine P1M5 dongles share the same SALT_STRING, so they
                 // produce a valid hash even without a registry entry.
-                if is_p1_hex6(username) && self.verify_password(username, password) {
-                    warn!("unregistered device accepted via fallback: {username}");
-                    return Ok(username.clone());
+                if is_p1_hex6(username) {
+                    match self.verify_password(username, password) {
+                        SaltMatch::Primary => {
+                            self.unregistered_fallback_auths
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            warn!("unregistered device accepted via fallback: {username}");
+                            return Ok(username.clone());
+                        }
+                        SaltMatch::Legacy => {
+                            self.unregistered_fallback_auths
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            self.record_legacy_salt_auth(username);
+                            warn!(
+                                "unregistered device accepted via fallback with legacy SALT: {username}"
+                            );
+                            return Ok(username.clone());
+                        }
+                        SaltMatch::None => {}
+                    }
                 }
                 return Err(AuthError::UnknownDevice);
             }
@@ -263,8 +351,17 @@ impl CompositeAuth {
     }
 
     pub fn with_static_devices(salt: String, static_devices: StaticDeviceAuth) -> Self {
+        Self::with_options(salt, None, true, static_devices)
+    }
+
+    pub fn with_options(
+        salt: String,
+        legacy_salt: Option<String>,
+        allow_unregistered_fallback: bool,
+        static_devices: StaticDeviceAuth,
+    ) -> Self {
         Self {
-            password: PasswordAuth::new(salt),
+            password: PasswordAuth::with_options(salt, legacy_salt, allow_unregistered_fallback),
             static_devices,
         }
     }
@@ -272,6 +369,16 @@ impl CompositeAuth {
     pub fn from_env(salt: String) -> Result<Self, String> {
         let static_devices = StaticDeviceAuth::from_env_or_embedded()?;
         Ok(Self::with_static_devices(salt, static_devices))
+    }
+
+    pub fn from_config(config: &crate::config::AuthConfig) -> Result<Self, String> {
+        let static_devices = StaticDeviceAuth::from_env_or_embedded()?;
+        Ok(Self::with_options(
+            config.salt.clone(),
+            config.legacy_salt.clone(),
+            config.allow_unregistered_fallback,
+            static_devices,
+        ))
     }
 
     pub fn update_registry(&self, entries: Vec<registry::DeviceEntry>) {
@@ -284,6 +391,22 @@ impl CompositeAuth {
 
     pub fn has_static_device(&self, client_id: &str) -> bool {
         self.static_devices.passwords.contains_key(client_id)
+    }
+
+    pub fn legacy_salt_auths(&self) -> usize {
+        self.password.legacy_salt_auths()
+    }
+
+    pub fn legacy_salt_devices_count(&self) -> usize {
+        self.password.legacy_salt_devices_count()
+    }
+
+    pub fn unregistered_fallback_auths(&self) -> usize {
+        self.password.unregistered_fallback_auths()
+    }
+
+    pub fn allow_unregistered_fallback(&self) -> bool {
+        self.password.allow_unregistered_fallback()
     }
 }
 
@@ -596,5 +719,172 @@ mod tests {
             None => std::env::remove_var("CONDUIT_STATIC_DEVICES_FILE"),
         }
         assert!(res.is_err());
+    }
+
+    fn salt_password(salt: &str, device_id: &str) -> Vec<u8> {
+        let mut hasher = Sha256::new();
+        hasher.update(format!("{salt}{device_id}"));
+        let hash = hasher.finalize();
+        base64::engine::general_purpose::STANDARD
+            .encode(&hash[..10])
+            .into_bytes()
+    }
+
+    #[tokio::test]
+    async fn test_dual_salt_primary_legacy_and_counters() {
+        let auth = PasswordAuth::with_options("new-salt".into(), Some("old-salt".into()), true);
+        auth.update_registry(vec![
+            registry::DeviceEntry::salt("P1M5_aabbccddeeff"),
+            registry::DeviceEntry::salt("P1M5_112233445566"),
+        ]);
+
+        // Primary salt accepted, legacy counters remain 0
+        let pw_new = salt_password("new-salt", "P1M5_aabbccddeeff");
+        assert_eq!(
+            auth.authenticate(&connect_pkt(
+                "P1M5_aabbccddeeff",
+                "P1M5_aabbccddeeff",
+                &pw_new
+            ))
+            .await
+            .unwrap(),
+            "P1M5_aabbccddeeff"
+        );
+        assert_eq!(auth.legacy_salt_auths(), 0);
+        assert_eq!(auth.legacy_salt_devices_count(), 0);
+
+        // Legacy salt accepted and counted; repeat auth by same device deduplicates device count
+        let pw_old_1 = salt_password("old-salt", "P1M5_aabbccddeeff");
+        assert_eq!(
+            auth.authenticate(&connect_pkt(
+                "P1M5_aabbccddeeff",
+                "P1M5_aabbccddeeff",
+                &pw_old_1
+            ))
+            .await
+            .unwrap(),
+            "P1M5_aabbccddeeff"
+        );
+        assert_eq!(auth.legacy_salt_auths(), 1);
+        assert_eq!(auth.legacy_salt_devices_count(), 1);
+
+        assert_eq!(
+            auth.authenticate(&connect_pkt(
+                "P1M5_aabbccddeeff",
+                "P1M5_aabbccddeeff",
+                &pw_old_1
+            ))
+            .await
+            .unwrap(),
+            "P1M5_aabbccddeeff"
+        );
+        assert_eq!(auth.legacy_salt_auths(), 2);
+        assert_eq!(auth.legacy_salt_devices_count(), 1);
+
+        // Second distinct device authenticating with legacy salt increments distinct device count
+        let pw_old_2 = salt_password("old-salt", "P1M5_112233445566");
+        assert_eq!(
+            auth.authenticate(&connect_pkt(
+                "P1M5_112233445566",
+                "P1M5_112233445566",
+                &pw_old_2
+            ))
+            .await
+            .unwrap(),
+            "P1M5_112233445566"
+        );
+        assert_eq!(auth.legacy_salt_auths(), 3);
+        assert_eq!(auth.legacy_salt_devices_count(), 2);
+
+        // Wrong password rejected even when legacy salt is configured
+        assert!(matches!(
+            auth.authenticate(&connect_pkt(
+                "P1M5_aabbccddeeff",
+                "P1M5_aabbccddeeff",
+                b"wrong-password"
+            ))
+            .await,
+            Err(AuthError::InvalidCredentials)
+        ));
+        assert_eq!(auth.legacy_salt_auths(), 3);
+    }
+
+    #[tokio::test]
+    async fn test_legacy_salt_unset_rejects_old_salt() {
+        let auth = PasswordAuth::with_options("new-salt".into(), None, true);
+        auth.update_registry(vec![registry::DeviceEntry::salt("P1M5_aabbccddeeff")]);
+
+        let pw_old = salt_password("old-salt", "P1M5_aabbccddeeff");
+        assert!(matches!(
+            auth.authenticate(&connect_pkt(
+                "P1M5_aabbccddeeff",
+                "P1M5_aabbccddeeff",
+                &pw_old
+            ))
+            .await,
+            Err(AuthError::InvalidCredentials)
+        ));
+
+        let pw_new = salt_password("new-salt", "P1M5_aabbccddeeff");
+        assert_eq!(
+            auth.authenticate(&connect_pkt(
+                "P1M5_aabbccddeeff",
+                "P1M5_aabbccddeeff",
+                &pw_new
+            ))
+            .await
+            .unwrap(),
+            "P1M5_aabbccddeeff"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_unregistered_p1_fallback_toggle() {
+        let pw_primary = salt_password("new-salt", "P1AABBCC");
+        let pw_legacy = salt_password("old-salt", "P1DDEEFF");
+
+        // Fallback enabled -> unregistered P1XXXXXX accepted and counted (both primary and legacy)
+        let auth_open =
+            PasswordAuth::with_options("new-salt".into(), Some("old-salt".into()), true);
+        assert!(auth_open.allow_unregistered_fallback());
+        assert_eq!(
+            auth_open
+                .authenticate(&connect_pkt("P1AABBCC", "P1AABBCC", &pw_primary))
+                .await
+                .unwrap(),
+            "P1AABBCC"
+        );
+        assert_eq!(auth_open.unregistered_fallback_auths(), 1);
+        assert_eq!(auth_open.legacy_salt_auths(), 0);
+
+        assert_eq!(
+            auth_open
+                .authenticate(&connect_pkt("P1DDEEFF", "P1DDEEFF", &pw_legacy))
+                .await
+                .unwrap(),
+            "P1DDEEFF"
+        );
+        assert_eq!(auth_open.unregistered_fallback_auths(), 2);
+        assert_eq!(auth_open.legacy_salt_auths(), 1);
+        assert_eq!(auth_open.legacy_salt_devices_count(), 1);
+
+        // Fallback disabled -> unregistered P1XXXXXX rejected with UnknownDevice
+        let auth_strict =
+            PasswordAuth::with_options("new-salt".into(), Some("old-salt".into()), false);
+        assert!(!auth_strict.allow_unregistered_fallback());
+        assert!(matches!(
+            auth_strict
+                .authenticate(&connect_pkt("P1AABBCC", "P1AABBCC", &pw_primary))
+                .await,
+            Err(AuthError::UnknownDevice)
+        ));
+        assert!(matches!(
+            auth_strict
+                .authenticate(&connect_pkt("P1DDEEFF", "P1DDEEFF", &pw_legacy))
+                .await,
+            Err(AuthError::UnknownDevice)
+        ));
+        assert_eq!(auth_strict.unregistered_fallback_auths(), 0);
+        assert_eq!(auth_strict.legacy_salt_auths(), 0);
     }
 }

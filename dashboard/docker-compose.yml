@@ -13,8 +13,11 @@
 #   CONDUIT_API_ADMIN_TOKEN
 #
 # Env vars optional:
-#   CONDUIT_API_READ_TOKEN       # read-only API token for dashboard & metrics sidecar (must differ from ADMIN_TOKEN)
-#   CONDUIT_STATIC_DEVICES_FILE  # path inside container to 1st-gen static devices JSON (also bind-mount the file :ro)
+#   CONDUIT_API_READ_TOKEN              # read-only API token for dashboard & metrics sidecar (must differ from ADMIN_TOKEN)
+#   CONDUIT_STATIC_DEVICES_FILE         # path inside container to 1st-gen static devices JSON (also bind-mount the file :ro)
+#   CONDUIT_AUTH_SALT_LEGACY            # optional previous SALT accepted during dual-SALT OTA rotation
+#   CONDUIT_ALLOW_UNREGISTERED_FALLBACK # default true; set false to reject unregistered P1XXXXXX devices
+#   CONDUIT_INFLUX_CA_CERT              # optional PEM CA cert path for InfluxDB TLS verification (also bind-mount :ro)
 
 version: "3.8"
 
@@ -46,6 +49,9 @@ services:
       CONDUIT_REGISTRY_RELOAD_SECS: "300"
       CONDUIT_REGISTRY_API_KEY: ${CONDUIT_REGISTRY_API_KEY}
       CONDUIT_AUTH_SALT: ${CONDUIT_AUTH_SALT}
+      CONDUIT_AUTH_SALT_LEGACY: ${CONDUIT_AUTH_SALT_LEGACY:-}
+      CONDUIT_ALLOW_UNREGISTERED_FALLBACK: ${CONDUIT_ALLOW_UNREGISTERED_FALLBACK:-true}
+      CONDUIT_INFLUX_CA_CERT: ${CONDUIT_INFLUX_CA_CERT:-}
       CONDUIT_API_ADMIN_TOKEN: ${CONDUIT_API_ADMIN_TOKEN}
       CONDUIT_API_READ_TOKEN: ${CONDUIT_API_READ_TOKEN:-}
       CONDUIT_STATIC_DEVICES_FILE: ${CONDUIT_STATIC_DEVICES_FILE:-}
@@ -81,6 +87,9 @@ services:
       CONDUIT_REGISTRY_RELOAD_SECS: "300"
       CONDUIT_REGISTRY_API_KEY: ${CONDUIT_REGISTRY_API_KEY}
       CONDUIT_AUTH_SALT: ${CONDUIT_AUTH_SALT}
+      CONDUIT_AUTH_SALT_LEGACY: ${CONDUIT_AUTH_SALT_LEGACY:-}
+      CONDUIT_ALLOW_UNREGISTERED_FALLBACK: ${CONDUIT_ALLOW_UNREGISTERED_FALLBACK:-true}
+      CONDUIT_INFLUX_CA_CERT: ${CONDUIT_INFLUX_CA_CERT:-}
       CONDUIT_API_ADMIN_TOKEN: ${CONDUIT_API_ADMIN_TOKEN}
       CONDUIT_API_READ_TOKEN: ${CONDUIT_API_READ_TOKEN:-}
       CONDUIT_STATIC_DEVICES_FILE: ${CONDUIT_STATIC_DEVICES_FILE:-}

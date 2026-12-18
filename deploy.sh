@@ -57,6 +57,22 @@ if [ -n "${CONDUIT_STATIC_DEVICES_FILE:-}" ]; then
         -e "CONDUIT_STATIC_DEVICES_FILE=${CONDUIT_STATIC_DEVICES_FILE}"
     )
 fi
+if [ -n "${CONDUIT_INFLUX_CA_CERT:-}" ]; then
+    [ -f "$CONDUIT_INFLUX_CA_CERT" ] || {
+        echo "ERROR: InfluxDB CA cert file not found: $CONDUIT_INFLUX_CA_CERT"
+        exit 1
+    }
+    EXTRA_DOCKER_ARGS+=(
+        -v "${CONDUIT_INFLUX_CA_CERT}:${CONDUIT_INFLUX_CA_CERT}:ro"
+        -e "CONDUIT_INFLUX_CA_CERT=${CONDUIT_INFLUX_CA_CERT}"
+    )
+fi
+if [ -n "${CONDUIT_AUTH_SALT_LEGACY:-}" ]; then
+    EXTRA_DOCKER_ARGS+=(-e "CONDUIT_AUTH_SALT_LEGACY=${CONDUIT_AUTH_SALT_LEGACY}")
+fi
+if [ -n "${CONDUIT_ALLOW_UNREGISTERED_FALLBACK:-}" ]; then
+    EXTRA_DOCKER_ARGS+=(-e "CONDUIT_ALLOW_UNREGISTERED_FALLBACK=${CONDUIT_ALLOW_UNREGISTERED_FALLBACK}")
+fi
 
 sudo docker rm -f "$NAME" 2>/dev/null || true
 sudo docker run -d \

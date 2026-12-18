@@ -139,6 +139,10 @@ struct StatusResponse {
     connected_devices: usize,
     messages_processed: usize,
     auth_failures: usize,
+    legacy_salt_auths: usize,
+    legacy_salt_devices: usize,
+    allow_unregistered_fallback: bool,
+    unregistered_fallback_auths: usize,
     parse_errors: usize,
     influx_flushed: usize,
     influx_failed: usize,
@@ -164,6 +168,10 @@ async fn status(State(state): State<AppState>) -> Json<StatusResponse> {
             .stats
             .auth_failures
             .load(std::sync::atomic::Ordering::Relaxed),
+        legacy_salt_auths: state.auth.legacy_salt_auths(),
+        legacy_salt_devices: state.auth.legacy_salt_devices_count(),
+        allow_unregistered_fallback: state.auth.allow_unregistered_fallback(),
+        unregistered_fallback_auths: state.auth.unregistered_fallback_auths(),
         parse_errors: state
             .stats
             .parse_errors
@@ -259,6 +267,28 @@ async fn metrics(State(state): State<AppState>) -> (StatusCode, String) {
                 .load(std::sync::atomic::Ordering::Relaxed) as f64,
             labels: HashMap::new(),
             help: "Total points failed to write to InfluxDB".into(),
+            metric_type: "counter".into(),
+        },
+        PromMetric {
+            name: "conduit_auth_legacy_salt_total".into(),
+            value: state.auth.legacy_salt_auths() as f64,
+            labels: HashMap::new(),
+            help: "Total MQTT authentications verified against CONDUIT_AUTH_SALT_LEGACY".into(),
+            metric_type: "counter".into(),
+        },
+        PromMetric {
+            name: "conduit_auth_legacy_salt_devices".into(),
+            value: state.auth.legacy_salt_devices_count() as f64,
+            labels: HashMap::new(),
+            help: "Distinct devices authenticated against CONDUIT_AUTH_SALT_LEGACY since startup"
+                .into(),
+            metric_type: "gauge".into(),
+        },
+        PromMetric {
+            name: "conduit_auth_unregistered_fallback_total".into(),
+            value: state.auth.unregistered_fallback_auths() as f64,
+            labels: HashMap::new(),
+            help: "Total unregistered P1XXXXXX devices accepted via fallback".into(),
             metric_type: "counter".into(),
         },
     ];
@@ -1192,5 +1222,111 @@ mod tests {
                 .status(),
             401
         );
+    }
+
+    #[tokio::test]
+    async fn test_status_and_metrics_expose_dual_salt_and_fallback_counters() {
+        use base64::Engine;
+        use sha2::{Digest, Sha256};
+
+        let static_devices = crate::auth::static_devices::StaticDeviceAuth::from_embedded();
+        let auth = Arc::new(CompositeAuth::with_options(
+            "primary-salt".into(),
+            Some("legacy-salt".into()),
+            true,
+            static_devices,
+        ));
+        auth.update_registry(vec![crate::auth::registry::DeviceEntry::salt(
+            "P1M5_aabbccddeeff",
+        )]);
+
+        let make_pw = |salt: &str, id: &str| {
+            let mut h = Sha256::new();
+            h.update(format!("{salt}{id}"));
+            let digest = h.finalize();
+            base64::engine::general_purpose::STANDARD
+                .encode(&digest[..10])
+                .into_bytes()
+        };
+
+        // 1 registered legacy auth + 1 unregistered fallback primary auth
+        auth.authenticate(&crate::mqtt::protocol::Connect {
+            clean_session: true,
+            keep_alive: 60,
+            client_id: "P1M5_aabbccddeeff".into(),
+            username: Some("P1M5_aabbccddeeff".into()),
+            password: Some(make_pw("legacy-salt", "P1M5_aabbccddeeff")),
+            will: None,
+        })
+        .await
+        .unwrap();
+        auth.authenticate(&crate::mqtt::protocol::Connect {
+            clean_session: true,
+            keep_alive: 60,
+            client_id: "P1123456".into(),
+            username: Some("P1123456".into()),
+            password: Some(make_pw("primary-salt", "P1123456")),
+            will: None,
+        })
+        .await
+        .unwrap();
+
+        let state = AppState {
+            stats: ServerStats::new(),
+            influx_flushed: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            influx_failed: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            auth,
+            command_subs: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            registry_config: RegistryConfig {
+                url: String::new(),
+                api_key: String::new(),
+                reload_interval_secs: None,
+            },
+            admin_token: "admin-tok".into(),
+            read_token: "read-tok".into(),
+            limits: LimitsConfig {
+                max_connections: 10,
+                max_payload_bytes: 65536,
+                max_topic_depth: 8,
+                keep_alive_grace_secs: 30,
+                connection_timeout_secs: 10,
+            },
+            uptime: std::time::Instant::now(),
+            tls_enabled: false,
+            plain_enabled: true,
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router(state)).await;
+        });
+
+        let http = reqwest::Client::new();
+        let status_json: serde_json::Value = http
+            .get(format!("http://{addr}/status"))
+            .bearer_auth("read-tok")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(status_json["legacy_salt_auths"], 1);
+        assert_eq!(status_json["legacy_salt_devices"], 1);
+        assert_eq!(status_json["allow_unregistered_fallback"], true);
+        assert_eq!(status_json["unregistered_fallback_auths"], 1);
+
+        let metrics_text = http
+            .get(format!("http://{addr}/metrics"))
+            .bearer_auth("read-tok")
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(metrics_text.contains("conduit_auth_legacy_salt_total 1\n"));
+        assert!(metrics_text.contains("conduit_auth_legacy_salt_devices 1\n"));
+        assert!(metrics_text.contains("conduit_auth_unregistered_fallback_total 1\n"));
     }
 }
