@@ -440,5 +440,37 @@ mod tests {
             b"{\"unknown_key\":\"val\xFF\"}"
         ))
         .is_err());
+
+        // Control byte splitting fractional digits in a numeric literal must fail closed
+        let err_frac_num = parse_telemetry(&packet(
+            "P1M5/P1851D28/data/readings",
+            b"{\"1-0:32.7.0\":{\"value\":230.\x0A5}}",
+        ))
+        .unwrap_err();
+        assert!(
+            err_frac_num.starts_with("JSON: "),
+            "unexpected error: {err_frac_num}"
+        );
+    }
+
+    #[test]
+    fn test_ac2_3_all_ascii_control_bytes_0x00_to_0x1f_sanitized() {
+        let mut sys_payload = Vec::new();
+        sys_payload.extend_from_slice(br#"{"fw_ver":"v1.0.49-ow","wifi_ssid":"A"#);
+        for b in 0x00u8..=0x1Fu8 {
+            sys_payload.push(b);
+        }
+        sys_payload.extend_from_slice(br#"B"}"#);
+
+        let reading = parse_telemetry(&packet("P1M5/P183B0BC/sys/config", &sys_payload)).unwrap();
+        let fields = fields_map(&reading);
+        let expected = format!("A{}B", " ".repeat(32));
+        assert_eq!(
+            fields.get("wifi_ssid").copied(),
+            Some(&FieldValue::String(expected))
+        );
+
+        let lp = reading.to_line_protocol("readings");
+        assert!(!lp.chars().any(|c| matches!(c, '\x00'..='\x1F')));
     }
 }

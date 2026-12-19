@@ -1,5 +1,7 @@
 """Unit tests for scripts/conduit-metrics.py (AC-1)."""
 
+import ast
+import sys
 import unittest
 from importlib import util as importlib_util
 from pathlib import Path
@@ -335,6 +337,101 @@ class TestConduitMetrics(unittest.TestCase):
                 now_epoch=t1 + 120,
             )
             self.assertEqual(state.start_epoch, anchored)
+
+    def test_ac1_3_restart_when_candidate_not_newer_advances_starttime(self):
+        # Edge case: uptime_dropped triggers while candidate <= prev_start
+        # (e.g., clock stepped back slightly across a restart: now - uptime <= prev_start).
+        state = cm.CumulativeState()
+        t1 = 1_700_001_000
+        cm.build_time_series(
+            _sample_status(uptime_secs=100, messages=500),
+            now_epoch=t1,
+            state=state,
+        )
+        self.assertEqual(state.start_epoch, t1 - 100)
+
+        # At t2 = t1 - 5 with uptime = 99 (< 100), candidate = t1 - 104 <= prev_start.
+        # Must advance past prev_start while keeping startTime < endTime (t1 - 6 < t1 - 5).
+        s2 = cm.build_time_series(
+            _sample_status(uptime_secs=99, messages=10),
+            now_epoch=t1 - 5,
+            state=state,
+        )
+        cum2, _ = _extract_intervals(s2)
+        expected_new_start = cm.format_rfc3339(t1 - 6)
+        for interval in cum2.values():
+            self.assertEqual(interval['startTime'], expected_new_start)
+            self.assertLess(interval['startTime'], interval['endTime'])
+        self.assertGreater(state.start_epoch, t1 - 100)
+
+        # Subsequent steady scrape holds the new startTime constant.
+        s3 = cm.build_time_series(
+            _sample_status(uptime_secs=115, messages=100),
+            now_epoch=t1 + 10,
+            state=state,
+        )
+        cum3, _ = _extract_intervals(s3)
+        for interval in cum3.values():
+            self.assertEqual(interval['startTime'], expected_new_start)
+
+    def test_ac1_4_secondary_counter_drop_and_clock_skew_clamp(self):
+        # Only parse_errors drops (while messages_processed and uptime increase),
+        # and now_epoch - uptime < prev_end -> clamps to prev_end.
+        state = cm.CumulativeState()
+        t1 = 1_700_001_000
+        cm.build_time_series(
+            _sample_status(uptime_secs=20, messages=50, parse_errors=10),
+            now_epoch=t1,
+            state=state,
+        )
+        first_start = state.start_epoch
+        self.assertEqual(first_start, t1 - 20)
+
+        # t2 = t1 + 60, uptime=65 (now - uptime = t1 - 5 < prev_end=t1),
+        # messages_processed increased 50->80, but parse_errors dropped 10->1.
+        t2 = t1 + 60
+        s2 = cm.build_time_series(
+            _sample_status(uptime_secs=65, messages=80, parse_errors=1),
+            now_epoch=t2,
+            state=state,
+        )
+        cum2, _ = _extract_intervals(s2)
+        second_start = next(iter(cum2.values()))['startTime']
+        # Clamped to prev_end (t1) because max(t1 - 5, t1) == t1
+        self.assertEqual(second_start, cm.format_rfc3339(t1))
+        self.assertGreater(state.start_epoch, first_start)
+        self.assertLess(second_start, cm.format_rfc3339(t2))
+
+    def test_ac1_5_float_uptime_secs_truncates_to_int(self):
+        state = cm.CumulativeState()
+        t1 = 1_700_001_000
+        s1 = cm.build_time_series(
+            _sample_status(uptime_secs=123.9, messages=10),
+            now_epoch=t1,
+            state=state,
+        )
+        cum1, _ = _extract_intervals(s1)
+        for interval in cum1.values():
+            self.assertEqual(interval['startTime'], cm.format_rfc3339(t1 - 123))
+
+    def test_ac1_6_script_uses_stdlib_only(self):
+        script_path = (
+            Path(__file__).resolve().parent.parent / 'scripts' / 'conduit-metrics.py'
+        )
+        tree = ast.parse(script_path.read_text(encoding='utf-8'))
+        imported: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    imported.add(alias.name.split('.')[0])
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                imported.add(node.module.split('.')[0])
+        non_stdlib = sorted(imported - sys.stdlib_module_names)
+        self.assertEqual(
+            non_stdlib,
+            [],
+            f'scripts/conduit-metrics.py must use stdlib only, found: {non_stdlib}',
+        )
 
 
 if __name__ == '__main__':

@@ -193,6 +193,20 @@ async fn e2e_p1m5_sanitization_and_recent_parse_errors_in_status() {
     );
     assert_eq!(fields.get("v_l1").copied(), Some(&FieldValue::Float(232.5)));
 
+    // 1b. P1M5 /sys/config with Latin-1 0xE9 + control byte 0x0A recovers without parse error
+    let mut dirty_sys_payload = Vec::new();
+    dirty_sys_payload.extend_from_slice(br#"{"fw_ver":"v1.0.49-ow","wifi_ssid":"Caf"#);
+    dirty_sys_payload.extend_from_slice(&[0xE9, 0x0A]);
+    dirty_sys_payload.extend_from_slice(br#"Net","uptime":123}"#);
+    mqtt_publish_qos1(&mut p1, 11, "P1M5/P1851D28/sys/config", &dirty_sys_payload).await;
+
+    let sys_reading = timeout(Duration::from_secs(3), influx_rx.recv())
+        .await
+        .expect("timed out waiting for recovered P1M5 sys/config reading")
+        .expect("influx channel closed");
+    let sys_lp = sys_reading.to_line_protocol("readings");
+    assert!(!sys_lp.contains('\n') && !sys_lp.contains('\r') && !sys_lp.contains('\0'));
+
     let status_clean: serde_json::Value = http
         .get(&status_url)
         .bearer_auth(TEST_READ_TOKEN)
@@ -214,7 +228,7 @@ async fn e2e_p1m5_sanitization_and_recent_parse_errors_in_status() {
     )
     .await;
 
-    // 3. DEV/* adapter publishes invalid JSON -> recorded in recent_parse_errors (newest-first)
+    // 3. DEV/* adapter publishes invalid JSON with sensitive marker -> recorded in recent_parse_errors (newest-first)
     let mut plug = mqtt_connect(
         mqtt_addr,
         "shellyplusplugs-112233445566",
@@ -222,10 +236,25 @@ async fn e2e_p1m5_sanitization_and_recent_parse_errors_in_status() {
         plug_token,
     )
     .await;
-    mqtt_publish_qos1(&mut plug, 3, "DEV/plug01/status/switch:0", b"{not-json").await;
+    mqtt_publish_qos1(
+        &mut plug,
+        3,
+        "DEV/plug01/status/switch:0",
+        b"{not-json-DEV_SECRET_MARKER",
+    )
+    .await;
 
-    // Verify /status authz (401 without token)
+    // Verify /status authz (401 without token and 401 with invalid Bearer token)
     assert_eq!(http.get(&status_url).send().await.unwrap().status(), 401);
+    assert_eq!(
+        http.get(&status_url)
+            .bearer_auth("wrong-bearer-token")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
 
     // Verify /status exposes both parse errors newest-first with read token
     let status_after: serde_json::Value = http
@@ -242,10 +271,13 @@ async fn e2e_p1m5_sanitization_and_recent_parse_errors_in_status() {
     let recent = status_after["recent_parse_errors"].as_array().unwrap();
     assert_eq!(recent.len(), 2);
 
-    // Index 0: newest (DEV/* adapter path)
+    // Index 0: newest (DEV/* adapter path), no raw payload or credentials leaked
     assert_eq!(recent[0]["device_id"], "dev_plug01");
     assert_eq!(recent[0]["topic"], "DEV/plug01/status/switch:0");
-    assert!(!recent[0]["error"].as_str().unwrap().is_empty());
+    let dev_err = recent[0]["error"].as_str().unwrap();
+    assert!(!dev_err.is_empty());
+    assert!(!dev_err.contains("DEV_SECRET_MARKER"));
+    assert!(!dev_err.contains("plug-secret-token-220"));
     assert!(chrono::DateTime::parse_from_rfc3339(recent[0]["timestamp"].as_str().unwrap()).is_ok());
 
     // Index 1: older (P1M5 parser path), and raw payload marker is not echoed
@@ -255,14 +287,39 @@ async fn e2e_p1m5_sanitization_and_recent_parse_errors_in_status() {
     assert!(p1_err.starts_with("JSON: "), "unexpected error: {p1_err}");
     assert!(!p1_err.contains("SECRET_RAW_PAYLOAD_MARKER"));
 
-    // Verify admin token also gets 200
+    // Verify admin token also gets 200 and full response never leaks credentials/raw payloads
+    let admin_resp = http
+        .get(&status_url)
+        .bearer_auth(TEST_ADMIN_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(admin_resp.status(), 200);
+    let admin_body_text = admin_resp.text().await.unwrap();
+    assert!(!admin_body_text.contains("SECRET_RAW_PAYLOAD_MARKER"));
+    assert!(!admin_body_text.contains("DEV_SECRET_MARKER"));
+    assert!(!admin_body_text.contains("plug-secret-token-220"));
+
+    // Poison recent_parse_errors mutex and verify GET /status still returns HTTP 200
+    let err_arc = stats.recent_parse_errors.clone();
+    let _ = std::thread::spawn(move || {
+        let _guard = err_arc.lock().unwrap();
+        panic!("intentional poison for /status resilience test");
+    })
+    .join();
+    let poisoned_status = http
+        .get(&status_url)
+        .bearer_auth(TEST_READ_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(poisoned_status.status(), 200);
+    let poisoned_json: serde_json::Value = poisoned_status.json().await.unwrap();
     assert_eq!(
-        http.get(&status_url)
-            .bearer_auth(TEST_ADMIN_TOKEN)
-            .send()
-            .await
+        poisoned_json["recent_parse_errors"]
+            .as_array()
             .unwrap()
-            .status(),
-        200
+            .len(),
+        2
     );
 }
