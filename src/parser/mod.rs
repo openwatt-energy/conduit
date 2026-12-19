@@ -41,20 +41,25 @@ fn escape_lp_tag(input: &str) -> String {
                 out.push('\\');
                 out.push(ch);
             }
-            '\n' | '\r' | '\0' => {}
+            '\x00'..='\x1F' => {}
             _ => out.push(ch),
         }
+    }
+    // In InfluxDB Line Protocol tags, `\` does not escape `\`, so a trailing `\`
+    // would escape the following `,`, `=`, or ` ` delimiter.
+    while out.ends_with('\\') {
+        out.pop();
     }
     out
 }
 
-fn escape_lp_string(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
+fn escape_lp_string(v: &str) -> String {
+    let mut out = String::with_capacity(v.len());
+    for ch in v.chars() {
         match ch {
             '\\' => out.push_str("\\\\"),
             '"' => out.push_str("\\\""),
-            '\r' | '\n' | '\0' => {}
+            '\x00'..='\x1F' => out.push(' '),
             _ => out.push(ch),
         }
     }
@@ -69,16 +74,19 @@ impl ParsedReading {
         s.push_str(measurement);
         s.push_str(",ow_id=");
         s.push_str(&escape_lp_tag(&self.ow_id));
-        if !self.device_type.is_empty() {
+        let device_type = escape_lp_tag(&self.device_type);
+        if !device_type.is_empty() {
             s.push_str(",device_type=");
-            s.push_str(&escape_lp_tag(&self.device_type));
+            s.push_str(&device_type);
         }
         for (k, v) in &self.tags {
-            if !k.is_empty() && !v.is_empty() {
+            let ek = escape_lp_tag(k);
+            let ev = escape_lp_tag(v);
+            if !ek.is_empty() && !ev.is_empty() {
                 s.push(',');
-                s.push_str(&escape_lp_tag(k));
+                s.push_str(&ek);
                 s.push('=');
-                s.push_str(&escape_lp_tag(v));
+                s.push_str(&ev);
             }
         }
 
@@ -142,8 +150,14 @@ pub fn derive_ow_id(client_id: &str, topic: &str) -> String {
 }
 
 fn parse_p1m5_json(payload: &[u8], ow_id: &str, topic: &str) -> Result<serde_json::Value, String> {
-    if let Ok(json) = serde_json::from_slice::<serde_json::Value>(payload) {
-        return Ok(json);
+    let err = match serde_json::from_slice::<serde_json::Value>(payload) {
+        Ok(json) => return Ok(json),
+        Err(e) => e,
+    };
+
+    let has_control_bytes = payload.iter().any(|&b| b <= 0x1F);
+    if !has_control_bytes && std::str::from_utf8(payload).is_ok() {
+        return Err(format!("JSON: {err}"));
     }
 
     let sanitized: String = String::from_utf8_lossy(payload)
@@ -250,11 +264,12 @@ mod tests {
         let lp = reading.to_line_protocol("p1_dongles");
         assert_eq!(
             lp,
-            "device_telemetry,ow_id=dev_sma_01,gateway_id=ow_aabbccddeeff,adapter=sma_modbus_tcp,channel=0 note=\"a\\\\b\\\"cde\\\\\\\"\",grid_voltage_l1_v=236 123456"
+            "device_telemetry,ow_id=dev_sma_01,gateway_id=ow_aabbccddeeff,adapter=sma_modbus_tcp,channel=0 note=\"a\\\\b\\\"c  d e\\\\\\\"\",grid_voltage_l1_v=236 123456"
         );
         assert!(!lp.contains('\n'));
         assert!(!lp.contains('\r'));
         assert!(!lp.contains('\0'));
+        assert!(!lp.chars().any(|c| matches!(c, '\x00'..='\x1F')));
     }
 
     fn packet(topic: &str, payload: &[u8]) -> TelemetryPacket {
@@ -472,5 +487,160 @@ mod tests {
 
         let lp = reading.to_line_protocol("readings");
         assert!(!lp.chars().any(|c| matches!(c, '\x00'..='\x1F')));
+    }
+
+    /// Strict InfluxDB Line Protocol validator for a single-line reading containing
+    /// a quoted string field `field_name="..."`.
+    /// Verifies zero control chars, single line, valid `\\` / `\"` escaping inside
+    /// quotes, and clean delimiter termination (`','` or `' <timestamp>'`).
+    fn assert_safe_lp_string_field(lp: &str, field_name: &str) -> String {
+        assert_eq!(lp.lines().count(), 1, "LP must be a single line: {lp:?}");
+        assert!(
+            !lp.chars().any(|c| matches!(c, '\x00'..='\x1F')),
+            "LP must not contain ASCII control chars: {lp:?}"
+        );
+
+        let prefix = format!("{field_name}=\"");
+        let start = lp
+            .find(&prefix)
+            .unwrap_or_else(|| panic!("missing field {prefix} in LP: {lp:?}"))
+            + prefix.len();
+        let mut chars = lp[start..].chars();
+        let mut decoded = String::new();
+        let mut closed = false;
+
+        while let Some(ch) = chars.next() {
+            match ch {
+                '\\' => {
+                    let next = chars.next().unwrap_or_else(|| {
+                        panic!("dangling trailing backslash in LP string: {lp:?}")
+                    });
+                    assert!(
+                        next == '\\' || next == '"',
+                        "unexpected escape \\{next} in LP string: {lp:?}"
+                    );
+                    decoded.push(next);
+                }
+                '"' => {
+                    closed = true;
+                    break;
+                }
+                _ => decoded.push(ch),
+            }
+        }
+
+        assert!(closed, "unterminated LP string field in: {lp:?}");
+        let rest: String = chars.collect();
+        assert!(
+            rest.starts_with(',')
+                || (rest.starts_with(' ')
+                    && rest.len() > 1
+                    && rest[1..].chars().all(|c| c.is_ascii_digit())),
+            "LP string breakout detected — unexpected suffix {rest:?} in: {lp:?}"
+        );
+        decoded
+    }
+
+    #[test]
+    fn test_escape_lp_string_prevents_quote_backslash_and_control_breakout() {
+        assert_eq!(escape_lp_string(r"trailing\"), r"trailing\\");
+        assert_eq!(escape_lp_string(r#"a\"b"#), r#"a\\\"b"#);
+        assert_eq!(escape_lp_string(r"a\\b"), r"a\\\\b");
+        assert_eq!(escape_lp_string("line1\nline2\r\0\t"), "line1 line2   ");
+
+        let breakout = "a\\\" 1\np1_dongles,ow_id=p1m5_VICTIM w_delivered=9999 1\n#";
+        let reading = ParsedReading {
+            measurement: None,
+            ow_id: "p1m5_ATTACKER".into(),
+            device_type: "P1M5".into(),
+            sn_or_mac: "ATTACKER".into(),
+            tags: Vec::new(),
+            fields: vec![
+                ("wifi_ssid".into(), FieldValue::String(breakout.into())),
+                ("fw".into(), FieldValue::String(r"v1.0.49\".into())),
+            ],
+            timestamp_ns: 1766180000000000000,
+        };
+
+        let lp = reading.to_line_protocol("p1_dongles");
+        let decoded_ssid = assert_safe_lp_string_field(&lp, "wifi_ssid");
+        assert_eq!(
+            decoded_ssid,
+            "a\\\" 1 p1_dongles,ow_id=p1m5_VICTIM w_delivered=9999 1 #"
+        );
+        let decoded_fw = assert_safe_lp_string_field(&lp, "fw");
+        assert_eq!(decoded_fw, r"v1.0.49\");
+        assert!(lp.ends_with(" 1766180000000000000"));
+    }
+
+    #[test]
+    fn test_p1m5_json_lp_injection_blocked_on_fast_and_fallback_paths() {
+        // 1. Clean JSON fast path (`serde_json::from_slice`):
+        //    - Exact `\"` + `\n` breakout payload
+        //    - Trailing `\` in another string field
+        //    - JSON-escaped `\n`, `\r`, `\u0000`
+        let fast_payload = br#"{"wifi_ssid":"a\\\" 1\np1_dongles,ow_id=p1m5_VICTIM w_delivered=9999 1\n#","fw_ver":"v1\\","customer":"c\r\n\u0000end"}"#;
+        let fast_reading =
+            parse_telemetry(&packet("P1M5/P1851D28/sys/config", fast_payload)).unwrap();
+        let fast_lp = fast_reading.to_line_protocol("p1_dongles");
+        assert_eq!(
+            assert_safe_lp_string_field(&fast_lp, "wifi_ssid"),
+            "a\\\" 1 p1_dongles,ow_id=p1m5_VICTIM w_delivered=9999 1 #"
+        );
+        assert_eq!(assert_safe_lp_string_field(&fast_lp, "fw"), r"v1\");
+        assert_eq!(assert_safe_lp_string_field(&fast_lp, "customer"), "c   end");
+
+        // 2. Sanitization fallback path (raw 0xFF invalid UTF-8 + raw 0x07 control byte
+        //    forces `parse_p1m5_json` fallback alongside JSON-escaped breakout sequences):
+        let mut fallback_payload = Vec::new();
+        fallback_payload.extend_from_slice(
+            br#"{"wifi_ssid":"a\\\" 1\np1_dongles,ow_id=p1m5_VICTIM w_delivered=9999 1\n#"#,
+        );
+        fallback_payload.extend_from_slice(&[0xFF, 0x07]);
+        fallback_payload.extend_from_slice(br#"","fw_ver":"v1\\","customer":"c\r\n\u0000end"}"#);
+
+        // Confirm `from_slice` genuinely rejects it so the fallback path is exercised.
+        assert!(serde_json::from_slice::<serde_json::Value>(&fallback_payload).is_err());
+
+        let fallback_reading =
+            parse_telemetry(&packet("P1M5/P1851D28/sys/config", &fallback_payload)).unwrap();
+        let fallback_lp = fallback_reading.to_line_protocol("p1_dongles");
+        assert_eq!(
+            assert_safe_lp_string_field(&fallback_lp, "wifi_ssid"),
+            "a\\\" 1 p1_dongles,ow_id=p1m5_VICTIM w_delivered=9999 1 #\u{FFFD} "
+        );
+        assert_eq!(assert_safe_lp_string_field(&fallback_lp, "fw"), r"v1\");
+        assert_eq!(
+            assert_safe_lp_string_field(&fallback_lp, "customer"),
+            "c   end"
+        );
+    }
+
+    #[test]
+    fn test_escape_lp_tag_hardening_against_trailing_backslash_and_control_chars() {
+        assert_eq!(escape_lp_tag("normal_id-01"), "normal_id-01");
+        assert_eq!(escape_lp_tag("a,b=c d"), r"a\,b\=c\ d");
+        assert_eq!(escape_lp_tag(r"p1m5_ABC\"), "p1m5_ABC");
+        assert_eq!(escape_lp_tag(r"p1m5_ABC\\\"), "p1m5_ABC");
+        assert_eq!(escape_lp_tag("p1m5_ABC\\\n\r\0\x1B"), "p1m5_ABC");
+        assert_eq!(escape_lp_tag(r"\\\"), "");
+
+        let reading = ParsedReading {
+            measurement: None,
+            ow_id: r"p1m5_TEST\".into(),
+            device_type: r"P1M5\".into(),
+            sn_or_mac: "TEST".into(),
+            tags: vec![
+                ("channel".into(), r"0\".into()),
+                ("empty_after_strip".into(), r"\\\".into()),
+            ],
+            fields: vec![("v_l1".into(), FieldValue::Float(230.0))],
+            timestamp_ns: 42,
+        };
+        let lp = reading.to_line_protocol("p1_dongles");
+        assert_eq!(
+            lp,
+            "p1_dongles,ow_id=p1m5_TEST,device_type=P1M5,channel=0 v_l1=230 42"
+        );
     }
 }
