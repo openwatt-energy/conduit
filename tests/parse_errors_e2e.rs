@@ -300,6 +300,33 @@ async fn e2e_p1m5_sanitization_and_recent_parse_errors_in_status() {
     assert!(!admin_body_text.contains("DEV_SECRET_MARKER"));
     assert!(!admin_body_text.contains("plug-secret-token-220"));
 
+    // 4. P1M5 LAN sub-device telemetry with corrupt JSON -> also recorded in recent_parse_errors
+    mqtt_publish_qos1(
+        &mut p1,
+        4,
+        "P1M5/P1851D28/lan/sma_01/telemetry",
+        b"{not-json-LAN_SECRET_MARKER",
+    )
+    .await;
+
+    let status_lan: serde_json::Value = http
+        .get(&status_url)
+        .bearer_auth(TEST_READ_TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status_lan["parse_errors"], 3);
+    let recent_lan = status_lan["recent_parse_errors"].as_array().unwrap();
+    assert_eq!(recent_lan.len(), 3);
+    assert_eq!(recent_lan[0]["device_id"], "P1851D28");
+    assert_eq!(recent_lan[0]["topic"], "P1M5/P1851D28/lan/sma_01/telemetry");
+    let lan_err = recent_lan[0]["error"].as_str().unwrap();
+    assert!(!lan_err.is_empty());
+    assert!(!lan_err.contains("LAN_SECRET_MARKER"));
+
     // Poison recent_parse_errors mutex and verify GET /status still returns HTTP 200
     let err_arc = stats.recent_parse_errors.clone();
     let _ = std::thread::spawn(move || {
@@ -320,6 +347,6 @@ async fn e2e_p1m5_sanitization_and_recent_parse_errors_in_status() {
             .as_array()
             .unwrap()
             .len(),
-        2
+        3
     );
 }

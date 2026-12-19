@@ -463,6 +463,14 @@ async fn handle_connection(
                                 stats
                                     .parse_errors
                                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                stats.record_parse_error(
+                                    &device_id,
+                                    &topic,
+                                    &format!(
+                                        "oversized LAN telemetry payload: len={} max={max_len}",
+                                        publish.payload.len()
+                                    ),
+                                );
                             } else {
                                 let candidate_ow_id = format!("dev_{sub_id}");
                                 if auth.is_token_v1_device(&candidate_ow_id) {
@@ -474,6 +482,13 @@ async fn handle_connection(
                                     stats
                                         .parse_errors
                                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    stats.record_parse_error(
+                                        &device_id,
+                                        &topic,
+                                        &format!(
+                                            "LAN telemetry collision with token_v1 device {candidate_ow_id}"
+                                        ),
+                                    );
                                 } else {
                                     let gateway_id = auth.resolve_ow_id(&device_id);
                                     let now = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
@@ -499,6 +514,13 @@ async fn handle_connection(
                                                     1,
                                                     std::sync::atomic::Ordering::Relaxed,
                                                 );
+                                                stats.record_parse_error(
+                                                    &device_id,
+                                                    &topic,
+                                                    &format!(
+                                                        "LAN sub_id cardinality cap exceeded for gateway {gateway_id} sub_id={sub_id}"
+                                                    ),
+                                                );
                                             } else if influx_tx.send(reading).await.is_err() {
                                                 warn!("influx channel closed");
                                                 break;
@@ -516,6 +538,7 @@ async fn handle_connection(
                                             stats
                                                 .parse_errors
                                                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                            stats.record_parse_error(&device_id, &topic, &e);
                                         }
                                     }
                                 }
@@ -532,6 +555,14 @@ async fn handle_connection(
                                 stats
                                     .parse_errors
                                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                stats.record_parse_error(
+                                    &device_id,
+                                    &topic,
+                                    &format!(
+                                        "oversized lan/discovered payload: len={} max={max_len}",
+                                        publish.payload.len()
+                                    ),
+                                );
                             } else {
                                 match p1m5_lan::parse_lan_discovered(&publish.payload) {
                                     Ok(sanitized) => {
@@ -549,6 +580,7 @@ async fn handle_connection(
                                         stats
                                             .parse_errors
                                             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                        stats.record_parse_error(&device_id, &topic, &e);
                                     }
                                 }
                             }
@@ -564,6 +596,14 @@ async fn handle_connection(
                                 stats
                                     .parse_errors
                                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                stats.record_parse_error(
+                                    &device_id,
+                                    &topic,
+                                    &format!(
+                                        "oversized lan/config payload: len={} max={max_len}",
+                                        publish.payload.len()
+                                    ),
+                                );
                             } else {
                                 match p1m5_lan::parse_lan_config(&publish.payload) {
                                     Ok(sanitized) => {
@@ -577,6 +617,7 @@ async fn handle_connection(
                                         stats
                                             .parse_errors
                                             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                        stats.record_parse_error(&device_id, &topic, &e);
                                     }
                                 }
                             }
