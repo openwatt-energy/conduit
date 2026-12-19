@@ -28,6 +28,14 @@ pub struct AuthFailure {
     pub ip: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ParseError {
+    pub timestamp: String,
+    pub device_id: String,
+    pub topic: String,
+    pub error: String,
+}
+
 #[derive(Clone)]
 pub struct ServerStats {
     pub connections: Arc<std::sync::atomic::AtomicUsize>,
@@ -36,6 +44,7 @@ pub struct ServerStats {
     pub parse_errors: Arc<std::sync::atomic::AtomicUsize>,
     pub lan_telemetry_total: Arc<std::sync::atomic::AtomicUsize>,
     pub recent_auth_failures: Arc<Mutex<Vec<AuthFailure>>>,
+    pub recent_parse_errors: Arc<Mutex<Vec<ParseError>>>,
     /// Global dedup of ACL denials, keyed by `device|topic` with last-seen
     /// timestamp. Prevents reconnection from re-spamming the same denial.
     pub denied_seen: Arc<Mutex<HashMap<String, std::time::Instant>>>,
@@ -50,10 +59,12 @@ pub struct ServerStats {
 }
 
 const MAX_RECENT_FAILURES: usize = 50;
+const MAX_RECENT_PARSE_ERRORS: usize = 50;
 const DENIAL_DEDUP_TTL: std::time::Duration = std::time::Duration::from_secs(3600);
 const MAX_DENIAL_CACHE: usize = 512;
 const MAX_FIRMWARE_ENTRIES: usize = 10_000;
 const MAX_METADATA_LEN: usize = 128;
+const MAX_PARSE_ERROR_TEXT_LEN: usize = 256;
 
 impl ServerStats {
     pub fn new() -> Self {
@@ -64,6 +75,7 @@ impl ServerStats {
             parse_errors: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             lan_telemetry_total: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             recent_auth_failures: Arc::new(Mutex::new(Vec::new())),
+            recent_parse_errors: Arc::new(Mutex::new(Vec::new())),
             denied_seen: Arc::new(Mutex::new(HashMap::new())),
             firmware: Arc::new(Mutex::new(HashMap::new())),
             lan_discovered: Arc::new(Mutex::new(BoundedTtlCache::new(
@@ -206,6 +218,27 @@ impl ServerStats {
             },
         );
         failures.truncate(MAX_RECENT_FAILURES);
+    }
+
+    pub fn record_parse_error(&self, device_id: &str, topic: &str, error: &str) {
+        let device_id: String = device_id.chars().take(MAX_METADATA_LEN).collect();
+        let topic: String = topic.chars().take(MAX_PARSE_ERROR_TEXT_LEN).collect();
+        let error: String = error.chars().take(MAX_PARSE_ERROR_TEXT_LEN).collect();
+
+        let mut errors = self
+            .recent_parse_errors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        errors.insert(
+            0,
+            ParseError {
+                timestamp: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                device_id,
+                topic,
+                error,
+            },
+        );
+        errors.truncate(MAX_RECENT_PARSE_ERRORS);
     }
 
     /// Returns true if this denial has NOT been logged recently and should be.
@@ -413,6 +446,7 @@ async fn handle_connection(
                             stats
                                 .parse_errors
                                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            stats.record_parse_error(&device_id, &topic, &e);
                         }
                     }
                 } else if let Some(lan_topic) = p1m5_lan::parse_p1m5_lan_topic(&publish.topic) {
@@ -429,6 +463,14 @@ async fn handle_connection(
                                 stats
                                     .parse_errors
                                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                stats.record_parse_error(
+                                    &device_id,
+                                    &topic,
+                                    &format!(
+                                        "oversized LAN telemetry payload: len={} max={max_len}",
+                                        publish.payload.len()
+                                    ),
+                                );
                             } else {
                                 let candidate_ow_id = format!("dev_{sub_id}");
                                 if auth.is_token_v1_device(&candidate_ow_id) {
@@ -440,6 +482,13 @@ async fn handle_connection(
                                     stats
                                         .parse_errors
                                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    stats.record_parse_error(
+                                        &device_id,
+                                        &topic,
+                                        &format!(
+                                            "LAN telemetry collision with token_v1 device {candidate_ow_id}"
+                                        ),
+                                    );
                                 } else {
                                     let gateway_id = auth.resolve_ow_id(&device_id);
                                     let now = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
@@ -465,6 +514,13 @@ async fn handle_connection(
                                                     1,
                                                     std::sync::atomic::Ordering::Relaxed,
                                                 );
+                                                stats.record_parse_error(
+                                                    &device_id,
+                                                    &topic,
+                                                    &format!(
+                                                        "LAN sub_id cardinality cap exceeded for gateway {gateway_id} sub_id={sub_id}"
+                                                    ),
+                                                );
                                             } else if influx_tx.send(reading).await.is_err() {
                                                 warn!("influx channel closed");
                                                 break;
@@ -482,6 +538,7 @@ async fn handle_connection(
                                             stats
                                                 .parse_errors
                                                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                            stats.record_parse_error(&device_id, &topic, &e);
                                         }
                                     }
                                 }
@@ -498,6 +555,14 @@ async fn handle_connection(
                                 stats
                                     .parse_errors
                                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                stats.record_parse_error(
+                                    &device_id,
+                                    &topic,
+                                    &format!(
+                                        "oversized lan/discovered payload: len={} max={max_len}",
+                                        publish.payload.len()
+                                    ),
+                                );
                             } else {
                                 match p1m5_lan::parse_lan_discovered(&publish.payload) {
                                     Ok(sanitized) => {
@@ -515,6 +580,7 @@ async fn handle_connection(
                                         stats
                                             .parse_errors
                                             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                        stats.record_parse_error(&device_id, &topic, &e);
                                     }
                                 }
                             }
@@ -530,6 +596,14 @@ async fn handle_connection(
                                 stats
                                     .parse_errors
                                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                stats.record_parse_error(
+                                    &device_id,
+                                    &topic,
+                                    &format!(
+                                        "oversized lan/config payload: len={} max={max_len}",
+                                        publish.payload.len()
+                                    ),
+                                );
                             } else {
                                 match p1m5_lan::parse_lan_config(&publish.payload) {
                                     Ok(sanitized) => {
@@ -543,6 +617,7 @@ async fn handle_connection(
                                         stats
                                             .parse_errors
                                             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                        stats.record_parse_error(&device_id, &topic, &e);
                                     }
                                 }
                             }
@@ -555,7 +630,6 @@ async fn handle_connection(
                     }
                 } else if publish.topic.contains("/data") || publish.topic.contains("/sys") {
                     let ow_id = auth.resolve_ow_id(&device_id);
-                    let _text = String::from_utf8_lossy(&publish.payload).to_string();
                     let topic = publish.topic.clone();
                     match crate::parser::parse_telemetry(&TelemetryPacket {
                         ow_id,
@@ -587,6 +661,7 @@ async fn handle_connection(
                             stats
                                 .parse_errors
                                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            stats.record_parse_error(&device_id, &topic, &e);
                         }
                     }
                 }
@@ -856,5 +931,72 @@ mod tests {
         let (fw, vendors) = stats.firmware_summary();
         assert_eq!(fw, vec![("v1.0.49".into(), 1)]);
         assert_eq!(vendors, vec![("openwatt".into(), 1)]);
+    }
+
+    #[test]
+    fn test_record_parse_error_order_cap_and_eviction() {
+        let stats = ServerStats::new();
+        assert!(stats.recent_parse_errors.lock().unwrap().is_empty());
+
+        for i in 0..75 {
+            stats.record_parse_error(
+                &format!("P1{:06X}", i),
+                &format!("P1M5/P1{:06X}/data/readings", i),
+                &format!("JSON: error #{i}"),
+            );
+        }
+
+        let errors = stats.recent_parse_errors.lock().unwrap().clone();
+        assert_eq!(errors.len(), MAX_RECENT_PARSE_ERRORS);
+        // Newest-first: index 0 is #74, index 49 is #25 (#0..#24 evicted)
+        assert_eq!(errors[0].device_id, "P100004A");
+        assert_eq!(errors[0].topic, "P1M5/P100004A/data/readings");
+        assert_eq!(errors[0].error, "JSON: error #74");
+        assert!(
+            chrono::DateTime::parse_from_rfc3339(&errors[0].timestamp).is_ok(),
+            "expected valid RFC 3339 timestamp, got {}",
+            errors[0].timestamp
+        );
+        assert!(errors[0].timestamp.ends_with('Z'));
+
+        assert_eq!(errors[49].device_id, "P1000019");
+        assert_eq!(errors[49].error, "JSON: error #25");
+    }
+
+    #[test]
+    fn test_record_parse_error_utf8_truncation() {
+        let stats = ServerStats::new();
+        let long_device = "é".repeat(200);
+        let long_topic = "⚡".repeat(350);
+        let long_error = "\u{FFFD}".repeat(400);
+
+        stats.record_parse_error(&long_device, &long_topic, &long_error);
+
+        let errors = stats.recent_parse_errors.lock().unwrap().clone();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].device_id.chars().count(), MAX_METADATA_LEN);
+        assert_eq!(errors[0].topic.chars().count(), MAX_PARSE_ERROR_TEXT_LEN);
+        assert_eq!(errors[0].error.chars().count(), MAX_PARSE_ERROR_TEXT_LEN);
+    }
+
+    #[test]
+    fn test_record_parse_error_recovers_from_poisoned_mutex() {
+        let stats = ServerStats::new();
+        let err_arc = stats.recent_parse_errors.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = err_arc.lock().unwrap();
+            panic!("intentional poison");
+        })
+        .join();
+
+        stats.record_parse_error("P1POISON", "P1M5/P1POISON/data/readings", "JSON: EOF");
+        let errors = stats
+            .recent_parse_errors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].device_id, "P1POISON");
+        assert_eq!(errors[0].error, "JSON: EOF");
     }
 }

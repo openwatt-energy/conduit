@@ -153,6 +153,7 @@ struct StatusResponse {
     influx_failed: usize,
     registry_entries: usize,
     recent_auth_failures: Vec<crate::mqtt::server::AuthFailure>,
+    recent_parse_errors: Vec<crate::mqtt::server::ParseError>,
 }
 
 async fn status(State(state): State<AppState>) -> Json<StatusResponse> {
@@ -189,6 +190,12 @@ async fn status(State(state): State<AppState>) -> Json<StatusResponse> {
             .load(std::sync::atomic::Ordering::Relaxed),
         registry_entries: state.auth.registry().len(),
         recent_auth_failures: state.stats.recent_auth_failures.lock().unwrap().clone(),
+        recent_parse_errors: state
+            .stats
+            .recent_parse_errors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone(),
     })
 }
 
@@ -1544,5 +1551,87 @@ mod tests {
         assert!(metrics_text.contains("conduit_auth_legacy_salt_total 1\n"));
         assert!(metrics_text.contains("conduit_auth_legacy_salt_devices 1\n"));
         assert!(metrics_text.contains("conduit_auth_unregistered_fallback_total 1\n"));
+    }
+
+    #[tokio::test]
+    async fn test_status_exposes_recent_parse_errors_with_authz() {
+        let stats = ServerStats::new();
+        let state = AppState {
+            stats: stats.clone(),
+            influx_flushed: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            influx_failed: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            auth: Arc::new(CompositeAuth::new("unit-test-salt".into())),
+            command_subs: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            registry_config: RegistryConfig {
+                url: String::new(),
+                api_key: String::new(),
+                reload_interval_secs: None,
+            },
+            admin_token: "admin-tok".into(),
+            read_token: "read-tok".into(),
+            limits: LimitsConfig {
+                max_connections: 10,
+                max_payload_bytes: 65536,
+                max_topic_depth: 8,
+                keep_alive_grace_secs: 30,
+                connection_timeout_secs: 10,
+            },
+            uptime: std::time::Instant::now(),
+            tls_enabled: false,
+            plain_enabled: true,
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router(state)).await;
+        });
+
+        let http = reqwest::Client::new();
+        let url = format!("http://{addr}/status");
+
+        // Unauthenticated -> 401
+        assert_eq!(http.get(&url).send().await.unwrap().status(), 401);
+
+        // Initially empty array
+        let initial: serde_json::Value = http
+            .get(&url)
+            .bearer_auth("read-tok")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(initial["recent_parse_errors"], serde_json::json!([]));
+
+        // Record two parse errors -> newest-first with exact 4 keys
+        stats.record_parse_error("P1000001", "P1M5/P1000001/data/readings", "JSON: eof");
+        stats.record_parse_error("dev_plug01", "DEV/plug01/status/switch:0", "invalid json");
+
+        let body: serde_json::Value = http
+            .get(&url)
+            .bearer_auth("admin-tok")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let arr = body["recent_parse_errors"].as_array().unwrap();
+        assert_eq!(arr.len(), 2);
+
+        let first = arr[0].as_object().unwrap();
+        let mut keys: Vec<&String> = first.keys().collect();
+        keys.sort();
+        assert_eq!(keys, vec!["device_id", "error", "timestamp", "topic"]);
+        assert_eq!(first["device_id"], "dev_plug01");
+        assert_eq!(first["topic"], "DEV/plug01/status/switch:0");
+        assert_eq!(first["error"], "invalid json");
+        assert!(chrono::DateTime::parse_from_rfc3339(first["timestamp"].as_str().unwrap()).is_ok());
+
+        assert_eq!(arr[1]["device_id"], "P1000001");
+        assert_eq!(arr[1]["topic"], "P1M5/P1000001/data/readings");
+        assert_eq!(arr[1]["error"], "JSON: eof");
     }
 }

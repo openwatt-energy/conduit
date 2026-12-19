@@ -69,8 +69,7 @@ pub fn get_config() -> &'static ParserConfig {
             serde_json::from_str(P1M5_CONFIG_JSON).expect("failed to parse configs/p1m5.json");
         let ss: serde_json::Value = serde_json::from_str(SMARTSTUFF_CONFIG_JSON)
             .expect("failed to parse configs/smartstuff.json");
-        cfg.smartstuff = serde_json::from_value(ss["smartstuff"].clone())
-            .unwrap_or_default();
+        cfg.smartstuff = serde_json::from_value(ss["smartstuff"].clone()).unwrap_or_default();
         cfg
     })
 }

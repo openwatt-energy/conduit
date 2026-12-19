@@ -13,8 +13,7 @@ struct MockState {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let addr = std::env::var("CONDUIT_MOCK_ADDR")
-        .unwrap_or_else(|_| "127.0.0.1:8086".into());
+    let addr = std::env::var("CONDUIT_MOCK_ADDR").unwrap_or_else(|_| "127.0.0.1:8086".into());
 
     let state = MockState::default();
 
@@ -86,9 +85,7 @@ struct StatsResponse {
 
 async fn stats(State(state): State<MockState>) -> Json<StatsResponse> {
     Json(StatsResponse {
-        writes_received: state
-            .write_count
-            .load(std::sync::atomic::Ordering::Relaxed),
+        writes_received: state.write_count.load(std::sync::atomic::Ordering::Relaxed),
         fail_mode: state.fail_mode.load(std::sync::atomic::Ordering::Relaxed),
     })
 }
