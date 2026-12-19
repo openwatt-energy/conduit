@@ -48,6 +48,19 @@ fn escape_lp_tag(input: &str) -> String {
     out
 }
 
+fn escape_lp_string(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\r' | '\n' | '\0' => {}
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 impl ParsedReading {
     pub fn to_line_protocol(&self, default_measurement: &str) -> String {
         let mut s = String::new();
@@ -85,7 +98,7 @@ impl ParsedReading {
                 }
                 FieldValue::String(v) => {
                     s.push('"');
-                    s.push_str(&v.replace('"', "\\\""));
+                    s.push_str(&escape_lp_string(v));
                     s.push('"');
                 }
                 FieldValue::Boolean(v) => {
@@ -174,5 +187,42 @@ pub fn parse_telemetry(packet: &TelemetryPacket) -> Result<ParsedReading, String
         }
     } else {
         Err(format!("not a data topic: {topic}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_to_line_protocol_escapes_string_fields_and_strips_control_chars() {
+        let reading = ParsedReading {
+            measurement: Some("device_telemetry".into()),
+            ow_id: "dev_sma_01".into(),
+            device_type: String::new(),
+            sn_or_mac: String::new(),
+            tags: vec![
+                ("gateway_id".into(), "ow_aabbccddeeff".into()),
+                ("adapter".into(), "sma_modbus_tcp".into()),
+                ("channel".into(), "0".into()),
+            ],
+            fields: vec![
+                (
+                    "note".into(),
+                    FieldValue::String("a\\b\"c\r\nd\0e\\\"".into()),
+                ),
+                ("grid_voltage_l1_v".into(), FieldValue::Float(236.0)),
+            ],
+            timestamp_ns: 123456,
+        };
+
+        let lp = reading.to_line_protocol("p1_dongles");
+        assert_eq!(
+            lp,
+            "device_telemetry,ow_id=dev_sma_01,gateway_id=ow_aabbccddeeff,adapter=sma_modbus_tcp,channel=0 note=\"a\\\\b\\\"cde\\\\\\\"\",grid_voltage_l1_v=236 123456"
+        );
+        assert!(!lp.contains('\n'));
+        assert!(!lp.contains('\r'));
+        assert!(!lp.contains('\0'));
     }
 }

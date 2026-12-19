@@ -125,7 +125,10 @@ impl AuthProvider for StaticDeviceAuth {
         Err(AuthError::UnknownDevice)
     }
 
-    fn check_topic_access(&self, client_id: &str, topic: &str, _is_subscribe: bool) -> AclResult {
+    fn check_topic_access(&self, client_id: &str, topic: &str, is_subscribe: bool) -> AclResult {
+        if crate::auth::topic_has_disallowed_chars_or_traversal(topic, is_subscribe) {
+            return AclResult { allowed: false };
+        }
         let mac_lower = client_id.to_lowercase();
         if mac_lower.is_empty() {
             return AclResult { allowed: false };
