@@ -47,6 +47,11 @@ pub fn router(state: AppState) -> axum::Router {
         .route("/metrics", get(metrics))
         .route("/admin/clients", get(admin_clients))
         .route("/admin/firmware", get(admin_firmware))
+        .route(
+            "/admin/lan-discovered/:device_id",
+            get(admin_lan_discovered),
+        )
+        .route("/admin/lan-config/:device_id", get(admin_lan_config))
         .layer(middleware::from_fn_with_state(
             tokens.clone(),
             require_read_or_admin_auth,
@@ -291,6 +296,30 @@ async fn metrics(State(state): State<AppState>) -> (StatusCode, String) {
             help: "Total unregistered P1XXXXXX devices accepted via fallback".into(),
             metric_type: "counter".into(),
         },
+        PromMetric {
+            name: "conduit_lan_telemetry_total".into(),
+            value: state
+                .stats
+                .lan_telemetry_total
+                .load(std::sync::atomic::Ordering::Relaxed) as f64,
+            labels: HashMap::new(),
+            help: "Total LAN sub-device telemetry points forwarded to InfluxDB".into(),
+            metric_type: "counter".into(),
+        },
+        PromMetric {
+            name: "conduit_lan_discovered_cached".into(),
+            value: state.stats.lan_discovered_cached_count() as f64,
+            labels: HashMap::new(),
+            help: "Current non-expired LAN discovery snapshots cached".into(),
+            metric_type: "gauge".into(),
+        },
+        PromMetric {
+            name: "conduit_lan_config_cached".into(),
+            value: state.stats.lan_config_cached_count() as f64,
+            labels: HashMap::new(),
+            help: "Current non-expired LAN config snapshots cached".into(),
+            metric_type: "gauge".into(),
+        },
     ];
 
     for m in &metrics {
@@ -380,6 +409,193 @@ async fn admin_firmware(State(state): State<AppState>) -> Json<FirmwareSummaryRe
             .map(|(vendor, count)| VendorCount { vendor, count })
             .collect(),
     })
+}
+
+#[derive(Serialize)]
+struct LanDiscoveredResponse {
+    device_id: String,
+    gateway_id: String,
+    client_id: String,
+    received_at: String,
+    age_secs: u64,
+    ttl_secs: u64,
+    #[serde(flatten)]
+    payload: crate::devices::p1m5_lan::LanDiscoveredPayload,
+}
+
+#[derive(Serialize)]
+struct LanConfigResponse {
+    device_id: String,
+    gateway_id: String,
+    client_id: String,
+    received_at: String,
+    age_secs: u64,
+    ttl_secs: u64,
+    #[serde(flatten)]
+    payload: crate::devices::p1m5_lan::LanConfigPayload,
+}
+
+enum GatewayCacheKeyLookup {
+    Candidates(Vec<String>),
+    Ambiguous,
+}
+
+fn push_unique(out: &mut Vec<String>, candidate: String) {
+    if !out.contains(&candidate) {
+        out.push(candidate);
+    }
+}
+
+fn resolve_gateway_cache_keys(requested_id: &str, auth: &CompositeAuth) -> GatewayCacheKeyLookup {
+    let mut candidates = Vec::new();
+    let registry = auth.registry();
+
+    // 1. Case-insensitive P1<HEX6> resolution
+    if is_p1_hex6_ci(requested_id) {
+        let upper = requested_id.to_ascii_uppercase();
+        let suffix = &upper[2..];
+        let fallback_key = format!("p1m5_{}", requested_id.to_ascii_lowercase());
+
+        let mut distinct_macs: Vec<String> = Vec::new();
+        for entry in &registry {
+            if let Some(mac) = entry.dongle.strip_prefix("P1M5_") {
+                if is_hex12(mac)
+                    && mac[6..12].eq_ignore_ascii_case(suffix)
+                    && !distinct_macs.iter().any(|m| m.eq_ignore_ascii_case(mac))
+                {
+                    distinct_macs.push(mac.to_string());
+                }
+            }
+        }
+
+        match distinct_macs.len() {
+            n if n > 1 => return GatewayCacheKeyLookup::Ambiguous,
+            1 => {
+                let mac = &distinct_macs[0];
+                push_unique(&mut candidates, format!("ow_{mac}"));
+                push_unique(&mut candidates, format!("ow_{}", mac.to_ascii_lowercase()));
+                push_unique(&mut candidates, format!("ow_{}", mac.to_ascii_uppercase()));
+                push_unique(&mut candidates, fallback_key);
+                push_unique(&mut candidates, requested_id.to_string());
+            }
+            _ => {
+                push_unique(&mut candidates, fallback_key);
+                push_unique(&mut candidates, requested_id.to_string());
+            }
+        }
+
+        return GatewayCacheKeyLookup::Candidates(candidates);
+    }
+
+    // 2. 12-hex MAC aliases: ow_<mac>, OW_<mac>, P1M5_<mac>, p1m5_<mac>, <mac>
+    let maybe_mac = requested_id
+        .strip_prefix("ow_")
+        .or_else(|| requested_id.strip_prefix("OW_"))
+        .or_else(|| requested_id.strip_prefix("P1M5_"))
+        .or_else(|| requested_id.strip_prefix("p1m5_"))
+        .filter(|m| is_hex12(m))
+        .or_else(|| is_hex12(requested_id).then_some(requested_id));
+
+    if let Some(mac) = maybe_mac {
+        let mac_lower = mac.to_ascii_lowercase();
+        let mac_upper = mac.to_ascii_uppercase();
+        let fallback_key = format!("p1m5_p1{}", &mac_lower[6..12]);
+
+        push_unique(&mut candidates, requested_id.to_string());
+        push_unique(&mut candidates, format!("ow_{mac_lower}"));
+        push_unique(&mut candidates, format!("ow_{mac_upper}"));
+        for entry in &registry {
+            if let Some(reg_mac) = entry.dongle.strip_prefix("P1M5_") {
+                if is_hex12(reg_mac) && reg_mac.eq_ignore_ascii_case(&mac_lower) {
+                    push_unique(&mut candidates, format!("ow_{reg_mac}"));
+                }
+            }
+        }
+        push_unique(&mut candidates, fallback_key);
+        return GatewayCacheKeyLookup::Candidates(candidates);
+    }
+
+    // 3. Exact key match (e.g. p1m5_p1855ea8 or non-hex12 P1M5_<serial>)
+    push_unique(&mut candidates, requested_id.to_string());
+    if let Some(serial) = requested_id
+        .strip_prefix("P1M5_")
+        .or_else(|| requested_id.strip_prefix("p1m5_"))
+        .filter(|s| !s.is_empty())
+    {
+        push_unique(&mut candidates, format!("ow_{serial}"));
+    }
+
+    GatewayCacheKeyLookup::Candidates(candidates)
+}
+
+async fn admin_lan_discovered(
+    State(state): State<AppState>,
+    Path(device_id): Path<String>,
+) -> Result<Json<LanDiscoveredResponse>, ApiError> {
+    if let Err(msg) = validate_device_id(&device_id) {
+        return Err(err_response(StatusCode::BAD_REQUEST, msg));
+    }
+
+    let candidates = match resolve_gateway_cache_keys(&device_id, &state.auth) {
+        GatewayCacheKeyLookup::Candidates(c) => c,
+        GatewayCacheKeyLookup::Ambiguous => {
+            return Err(err_response(StatusCode::CONFLICT, "ambiguous device alias"));
+        }
+    };
+
+    for key in &candidates {
+        if let Some((entry, age_secs)) = state.stats.get_lan_discovered(key) {
+            return Ok(Json(LanDiscoveredResponse {
+                device_id,
+                gateway_id: entry.gateway_id,
+                client_id: entry.client_id,
+                received_at: entry.received_at,
+                age_secs,
+                ttl_secs: crate::devices::p1m5_lan::LAN_CACHE_TTL_SECS,
+                payload: entry.payload,
+            }));
+        }
+    }
+
+    Err(err_response(
+        StatusCode::NOT_FOUND,
+        "no recent lan discovery for device",
+    ))
+}
+
+async fn admin_lan_config(
+    State(state): State<AppState>,
+    Path(device_id): Path<String>,
+) -> Result<Json<LanConfigResponse>, ApiError> {
+    if let Err(msg) = validate_device_id(&device_id) {
+        return Err(err_response(StatusCode::BAD_REQUEST, msg));
+    }
+
+    let candidates = match resolve_gateway_cache_keys(&device_id, &state.auth) {
+        GatewayCacheKeyLookup::Candidates(c) => c,
+        GatewayCacheKeyLookup::Ambiguous => {
+            return Err(err_response(StatusCode::CONFLICT, "ambiguous device alias"));
+        }
+    };
+
+    for key in &candidates {
+        if let Some((entry, age_secs)) = state.stats.get_lan_config(key) {
+            return Ok(Json(LanConfigResponse {
+                device_id,
+                gateway_id: entry.gateway_id,
+                client_id: entry.client_id,
+                received_at: entry.received_at,
+                age_secs,
+                ttl_secs: crate::devices::p1m5_lan::LAN_CACHE_TTL_SECS,
+                payload: entry.payload,
+            }));
+        }
+    }
+
+    Err(err_response(
+        StatusCode::NOT_FOUND,
+        "no recent lan config for device",
+    ))
 }
 
 static NEXT_PACKET_ID: AtomicU16 = AtomicU16::new(1);
