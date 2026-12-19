@@ -85,6 +85,11 @@ pub trait AuthProvider: Send + Sync {
     fn resolve_adapter(&self, _client_id: &str) -> Option<String> {
         None
     }
+
+    /// Returns `true` if `device_id` (e.g. `"dev_<sub_id>"`) is registered with `auth == "token_v1"`.
+    fn is_token_v1_device(&self, _device_id: &str) -> bool {
+        false
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -312,11 +317,36 @@ impl AuthProvider for PasswordAuth {
             .find(|e| e.dongle == client_id)
             .and_then(|e| e.adapter.clone())
     }
+
+    fn is_token_v1_device(&self, device_id: &str) -> bool {
+        let registry = self.registry.read().unwrap_or_else(|e| e.into_inner());
+        registry
+            .iter()
+            .any(|e| e.dongle == device_id && e.auth == "token_v1")
+    }
+}
+
+pub(crate) fn topic_has_disallowed_chars_or_traversal(topic: &str, is_subscribe: bool) -> bool {
+    if topic.bytes().any(|b| b < 0x20 || b == 0x7F) {
+        return true;
+    }
+    if !is_subscribe && topic.bytes().any(|b| b == b'+' || b == b'#') {
+        return true;
+    }
+    topic.split('/').any(|seg| seg == "..")
 }
 
 fn topic_owned_by_client(client_id: &str, topic: &str, is_subscribe: bool) -> bool {
     if crate::devices::is_device_client(client_id) {
         return crate::devices::topic_allowed_for_device(client_id, topic, is_subscribe);
+    }
+
+    if client_id == "control" {
+        return true;
+    }
+
+    if topic_has_disallowed_chars_or_traversal(topic, is_subscribe) {
+        return false;
     }
 
     if let Some(serial) = client_id.strip_prefix("P1M5_") {
@@ -326,7 +356,7 @@ fn topic_owned_by_client(client_id: &str, topic: &str, is_subscribe: bool) -> bo
     }
 
     // v1.0.47+ firmware format: P1<HEX6> (e.g., P1855EA8)
-    // Publishes to P1M5/<device_id>/data/readings and subscribes to P1M5/<device_id>/cmd.
+    // Publishes to P1M5/<device_id>/data/readings, P1M5/<device_id>/lan/*, and subscribes to P1M5/<device_id>/cmd.
     if is_p1_hex6(client_id) && topic_matches_prefix(topic, &format!("P1M5/{client_id}")) {
         return true;
     }
@@ -337,7 +367,7 @@ fn topic_owned_by_client(client_id: &str, topic: &str, is_subscribe: bool) -> bo
         }
     }
 
-    client_id == "control"
+    false
 }
 
 pub struct CompositeAuth {
@@ -443,6 +473,10 @@ impl AuthProvider for CompositeAuth {
             return None;
         }
         self.password.resolve_adapter(client_id)
+    }
+
+    fn is_token_v1_device(&self, device_id: &str) -> bool {
+        self.password.is_token_v1_device(device_id)
     }
 }
 
@@ -886,5 +920,96 @@ mod tests {
         ));
         assert_eq!(auth_strict.unregistered_fallback_auths(), 0);
         assert_eq!(auth_strict.legacy_salt_auths(), 0);
+    }
+
+    #[test]
+    fn test_p1m5_lan_acl_hardening_and_token_v1_lookup() {
+        let auth = CompositeAuth::new("test-salt".into());
+        auth.update_registry(vec![
+            registry::DeviceEntry::salt("P1855EA8"),
+            registry::DeviceEntry::token_v1("dev_plug01", "a".repeat(64), None),
+        ]);
+
+        assert!(auth.is_token_v1_device("dev_plug01"));
+        assert!(!auth.is_token_v1_device("P1855EA8"));
+        assert!(!auth.is_token_v1_device("dev_sma_3001234567"));
+
+        // Own P1M5 LAN topics allowed on PUBLISH & SUBSCRIBE
+        for topic in [
+            "P1M5/P1855EA8/lan/sma_3001234567/telemetry",
+            "P1M5/P1855EA8/lan/data/telemetry",
+            "P1M5/P1855EA8/lan/discovered",
+            "P1M5/P1855EA8/lan/config",
+        ] {
+            assert!(auth.check_topic_access("P1855EA8", topic, false).allowed);
+            assert!(auth.check_topic_access("P1855EA8", topic, true).allowed);
+        }
+        assert!(
+            auth.check_topic_access(
+                "P1M5_d4d4da855ea8",
+                "P1M5/d4d4da855ea8/lan/discovered",
+                false
+            )
+            .allowed
+        );
+
+        // Cross-gateway & prefix collisions denied
+        for topic in [
+            "P1M5/P1FFFFFF/lan/sma_01/telemetry",
+            "P1M5/P1855EA8X/lan/discovered",
+            "DEV/plug01/status/switch:0",
+            "BEPR/d4d4da855ea8/data",
+        ] {
+            assert!(!auth.check_topic_access("P1855EA8", topic, false).allowed);
+            assert!(!auth.check_topic_access("P1855EA8", topic, true).allowed);
+        }
+
+        // Wildcards allowed on SUBSCRIBE within own namespace, DENIED on PUBLISH
+        assert!(
+            auth.check_topic_access("P1855EA8", "P1M5/P1855EA8/#", true)
+                .allowed
+        );
+        assert!(
+            !auth
+                .check_topic_access("P1855EA8", "P1M5/P1855EA8/#", false)
+                .allowed
+        );
+        assert!(
+            !auth
+                .check_topic_access("P1855EA8", "P1M5/P1855EA8/lan/+/telemetry", false)
+                .allowed
+        );
+        assert!(
+            !auth
+                .check_topic_access("P1M5_d4d4da855ea8", "P1M5/d4d4da855ea8/lan/#", false)
+                .allowed
+        );
+        assert!(
+            !auth
+                .check_topic_access("ow_3030f9fd9234", "BEPR/3030f9fd9234/+", false)
+                .allowed
+        );
+
+        // Traversal & control characters denied on both PUBLISH & SUBSCRIBE
+        for bad in [
+            "P1M5/P1855EA8/lan/../other/telemetry",
+            "P1M5/P1855EA8/lan/discovered\n",
+            "P1M5/P1855EA8/lan/discovered\0",
+            "P1M5/P1855EA8/lan/discovered\x7F",
+            "P1M5/P1855EA8/lan/discovered\r",
+        ] {
+            assert!(!auth.check_topic_access("P1855EA8", bad, false).allowed);
+            assert!(!auth.check_topic_access("P1855EA8", bad, true).allowed);
+        }
+        assert!(
+            !auth
+                .check_topic_access("3030F9FD9234", "BEPR/3030f9fd9234/../other", false)
+                .allowed
+        );
+        assert!(
+            !auth
+                .check_topic_access("3030F9FD9234", "BEPR/3030f9fd9234/+", false)
+                .allowed
+        );
     }
 }

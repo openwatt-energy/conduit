@@ -149,6 +149,7 @@ impl Packet {
                 src.advance(1 + consumed);
                 len
             }
+            Err(DecodeError::Incomplete) => return Ok(None),
             Err(e) => return Err(e),
         };
 
@@ -745,5 +746,54 @@ mod tests {
         let mut buf = BytesMut::from(&b"\x36\x05\x00\x01a\x00\x01"[..]);
         let err = Packet::decode(&mut buf).unwrap_err();
         assert!(matches!(err, DecodeError::InvalidFixedHeader));
+    }
+
+    #[test]
+    fn test_decode_split_multibyte_remaining_length_header() {
+        // 3584-byte payload (worst-case set_lan_devices / lan/discovered) uses 2-byte Remaining Length
+        let payload = vec![b'x'; 3584];
+        let pkt = Packet::Publish(Publish {
+            dup: false,
+            qos: 1,
+            retain: false,
+            topic: "P1M5/P1855EA8/cmd".into(),
+            packet_id: Some(7),
+            payload: Bytes::from(payload),
+        });
+
+        let mut encoded = BytesMut::new();
+        pkt.encode(&mut encoded);
+        assert!(encoded.len() > 3600);
+        // Byte 1 has continuation bit set (0x80) because remaining_len >= 128
+        assert_ne!(encoded[1] & 0x80, 0);
+
+        // Feed byte-by-byte: bytes 0..2 split the 2-byte Remaining Length header across TCP reads
+        let mut stream_buf = BytesMut::new();
+        let mut decoded_pkt = None;
+        for (idx, &byte) in encoded.iter().enumerate() {
+            stream_buf.put_u8(byte);
+            match Packet::decode(&mut stream_buf) {
+                Ok(None) => {
+                    assert!(
+                        idx + 1 < encoded.len(),
+                        "packet must decode once final byte arrives"
+                    );
+                }
+                Ok(Some(p)) => {
+                    assert_eq!(idx + 1, encoded.len());
+                    decoded_pkt = Some(p);
+                }
+                Err(e) => panic!("unexpected decode error at byte {idx}: {e}"),
+            }
+        }
+        assert_eq!(decoded_pkt, Some(pkt));
+        assert!(stream_buf.is_empty());
+
+        // Malformed 5-byte remaining length (4 continuation bytes) must still error
+        let mut bad = BytesMut::from(&b"\x30\x80\x80\x80\x80\x01"[..]);
+        assert!(matches!(
+            Packet::decode(&mut bad),
+            Err(DecodeError::InvalidRemainingLength)
+        ));
     }
 }

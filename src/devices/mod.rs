@@ -1,3 +1,4 @@
+pub mod p1m5_lan;
 pub mod shelly_gen2;
 
 use crate::auth::topic_matches_prefix;

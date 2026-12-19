@@ -1,4 +1,10 @@
 use crate::config::LimitsConfig;
+use crate::devices::p1m5_lan::{
+    self, BoundedTtlCache, CachedLanConfig, CachedLanDiscovered, GatewaySubdeviceTracker,
+    LanConfigPayload, LanDiscoveredPayload, P1m5LanTopic, LAN_CACHE_TTL, LAN_SUBDEVICE_TTL,
+    MAX_LAN_CONFIG_PAYLOAD_BYTES, MAX_LAN_DISCOVERED_PAYLOAD_BYTES, MAX_LAN_GATEWAYS,
+    MAX_LAN_SUBDEVICES_PER_GATEWAY, MAX_LAN_TELEMETRY_PAYLOAD_BYTES,
+};
 use crate::mqtt::protocol::*;
 use crate::parser::{FieldValue, ParsedReading, TelemetryPacket};
 use bytes::BytesMut;
@@ -28,12 +34,19 @@ pub struct ServerStats {
     pub auth_failures: Arc<std::sync::atomic::AtomicUsize>,
     pub messages_processed: Arc<std::sync::atomic::AtomicUsize>,
     pub parse_errors: Arc<std::sync::atomic::AtomicUsize>,
+    pub lan_telemetry_total: Arc<std::sync::atomic::AtomicUsize>,
     pub recent_auth_failures: Arc<Mutex<Vec<AuthFailure>>>,
     /// Global dedup of ACL denials, keyed by `device|topic` with last-seen
     /// timestamp. Prevents reconnection from re-spamming the same denial.
     pub denied_seen: Arc<Mutex<HashMap<String, std::time::Instant>>>,
     /// Known-device metadata from `/sys/` telemetry, keyed by `client_id`: `(fw_version, customer)`.
     pub firmware: Arc<Mutex<HashMap<String, (String, String)>>>,
+    /// Bounded TTL cache of sanitized `P1M5/{p1_id}/lan/discovered` snapshots keyed by canonical gateway `ow_id`.
+    pub lan_discovered: Arc<Mutex<BoundedTtlCache<CachedLanDiscovered>>>,
+    /// Bounded TTL cache of sanitized `P1M5/{p1_id}/lan/config` acks/snapshots keyed by canonical gateway `ow_id`.
+    pub lan_config: Arc<Mutex<BoundedTtlCache<CachedLanConfig>>>,
+    /// Per-gateway distinct `sub_id` cardinality tracker (`MAX_LAN_SUBDEVICES_PER_GATEWAY` per 1h TTL).
+    pub lan_subdevices: Arc<Mutex<GatewaySubdeviceTracker>>,
 }
 
 const MAX_RECENT_FAILURES: usize = 50;
@@ -49,10 +62,96 @@ impl ServerStats {
             auth_failures: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             messages_processed: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             parse_errors: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            lan_telemetry_total: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             recent_auth_failures: Arc::new(Mutex::new(Vec::new())),
             denied_seen: Arc::new(Mutex::new(HashMap::new())),
             firmware: Arc::new(Mutex::new(HashMap::new())),
+            lan_discovered: Arc::new(Mutex::new(BoundedTtlCache::new(
+                MAX_LAN_GATEWAYS,
+                LAN_CACHE_TTL,
+            ))),
+            lan_config: Arc::new(Mutex::new(BoundedTtlCache::new(
+                MAX_LAN_GATEWAYS,
+                LAN_CACHE_TTL,
+            ))),
+            lan_subdevices: Arc::new(Mutex::new(GatewaySubdeviceTracker::new(
+                MAX_LAN_GATEWAYS,
+                MAX_LAN_SUBDEVICES_PER_GATEWAY,
+                LAN_SUBDEVICE_TTL,
+            ))),
         }
+    }
+
+    pub fn record_lan_discovered(
+        &self,
+        gateway_id: &str,
+        client_id: &str,
+        payload: LanDiscoveredPayload,
+    ) {
+        let now = std::time::Instant::now();
+        let entry = CachedLanDiscovered {
+            gateway_id: gateway_id.to_string(),
+            client_id: client_id.to_string(),
+            received_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            stored_at: now,
+            payload,
+        };
+        let mut cache = self
+            .lan_discovered
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cache.insert_at(gateway_id.to_string(), entry, now);
+    }
+
+    pub fn get_lan_discovered(&self, gateway_id: &str) -> Option<(CachedLanDiscovered, u64)> {
+        let cache = self
+            .lan_discovered
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cache
+            .get_fresh(gateway_id)
+            .map(|(entry, age)| (entry.clone(), age))
+    }
+
+    pub fn lan_discovered_cached_count(&self) -> usize {
+        let cache = self
+            .lan_discovered
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cache.count_fresh()
+    }
+
+    pub fn record_lan_config(&self, gateway_id: &str, client_id: &str, payload: LanConfigPayload) {
+        let now = std::time::Instant::now();
+        let entry = CachedLanConfig {
+            gateway_id: gateway_id.to_string(),
+            client_id: client_id.to_string(),
+            received_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            stored_at: now,
+            payload,
+        };
+        let mut cache = self.lan_config.lock().unwrap_or_else(|e| e.into_inner());
+        cache.insert_at(gateway_id.to_string(), entry, now);
+    }
+
+    pub fn get_lan_config(&self, gateway_id: &str) -> Option<(CachedLanConfig, u64)> {
+        let cache = self.lan_config.lock().unwrap_or_else(|e| e.into_inner());
+        cache
+            .get_fresh(gateway_id)
+            .map(|(entry, age)| (entry.clone(), age))
+    }
+
+    pub fn lan_config_cached_count(&self) -> usize {
+        let cache = self.lan_config.lock().unwrap_or_else(|e| e.into_inner());
+        cache.count_fresh()
+    }
+
+    pub fn check_and_record_lan_subdevice(&self, gateway_id: &str, sub_id: &str) -> bool {
+        let mut tracker = self
+            .lan_subdevices
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        tracker.check_and_record(gateway_id, sub_id)
     }
 
     /// Record a device's firmware version + customer from `/sys/` telemetry.
@@ -112,7 +211,7 @@ impl ServerStats {
     /// Returns true if this denial has NOT been logged recently and should be.
     pub fn should_log_denial(&self, device_id: &str, topic: &str) -> bool {
         let key = format!("{device_id}|{topic}");
-        let mut seen = self.denied_seen.lock().unwrap();
+        let mut seen = self.denied_seen.lock().unwrap_or_else(|e| e.into_inner());
         let now = std::time::Instant::now();
 
         // Opportunistically evict expired entries
@@ -314,6 +413,144 @@ async fn handle_connection(
                             stats
                                 .parse_errors
                                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                } else if let Some(lan_topic) = p1m5_lan::parse_p1m5_lan_topic(&publish.topic) {
+                    let topic = publish.topic.clone();
+                    match lan_topic {
+                        P1m5LanTopic::Telemetry { sub_id, .. } => {
+                            let max_len =
+                                MAX_LAN_TELEMETRY_PAYLOAD_BYTES.min(limits.max_payload_bytes);
+                            if publish.payload.len() > max_len {
+                                warn!(
+                                    "oversized LAN telemetry payload from {device_id} topic={topic} len={} max={max_len}",
+                                    publish.payload.len()
+                                );
+                                stats
+                                    .parse_errors
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            } else {
+                                let candidate_ow_id = format!("dev_{sub_id}");
+                                if auth.is_token_v1_device(&candidate_ow_id) {
+                                    if stats.should_log_denial(&device_id, &topic) {
+                                        warn!(
+                                            "blocked LAN telemetry collision with token_v1 device {candidate_ow_id} from {device_id}"
+                                        );
+                                    }
+                                    stats
+                                        .parse_errors
+                                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                } else {
+                                    let gateway_id = auth.resolve_ow_id(&device_id);
+                                    let now = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
+                                    match p1m5_lan::parse_lan_telemetry(
+                                        sub_id,
+                                        &gateway_id,
+                                        &publish.payload,
+                                        now,
+                                    ) {
+                                        Ok(reading) => {
+                                            if !stats
+                                                .check_and_record_lan_subdevice(&gateway_id, sub_id)
+                                            {
+                                                if stats.should_log_denial(
+                                                    &device_id,
+                                                    &format!("lan_subdevice_cap:{sub_id}"),
+                                                ) {
+                                                    warn!(
+                                                        "LAN sub_id cardinality cap exceeded for gateway {gateway_id} sub_id={sub_id}"
+                                                    );
+                                                }
+                                                stats.parse_errors.fetch_add(
+                                                    1,
+                                                    std::sync::atomic::Ordering::Relaxed,
+                                                );
+                                            } else if influx_tx.send(reading).await.is_err() {
+                                                warn!("influx channel closed");
+                                                break;
+                                            } else {
+                                                stats.lan_telemetry_total.fetch_add(
+                                                    1,
+                                                    std::sync::atomic::Ordering::Relaxed,
+                                                );
+                                            }
+                                        }
+                                        Err(e) => {
+                                            warn!(
+                                                "LAN telemetry parse error from {device_id} topic={topic}: {e}"
+                                            );
+                                            stats
+                                                .parse_errors
+                                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        P1m5LanTopic::Discovered { .. } => {
+                            let max_len =
+                                MAX_LAN_DISCOVERED_PAYLOAD_BYTES.min(limits.max_payload_bytes);
+                            if publish.payload.len() > max_len {
+                                warn!(
+                                    "oversized lan/discovered payload from {device_id} len={} max={max_len}",
+                                    publish.payload.len()
+                                );
+                                stats
+                                    .parse_errors
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            } else {
+                                match p1m5_lan::parse_lan_discovered(&publish.payload) {
+                                    Ok(sanitized) => {
+                                        let gateway_id = auth.resolve_ow_id(&device_id);
+                                        stats.record_lan_discovered(
+                                            &gateway_id,
+                                            &device_id,
+                                            sanitized,
+                                        );
+                                    }
+                                    Err(e) => {
+                                        warn!(
+                                            "lan/discovered parse error from {device_id} topic={topic}: {e}"
+                                        );
+                                        stats
+                                            .parse_errors
+                                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    }
+                                }
+                            }
+                        }
+                        P1m5LanTopic::Config { .. } => {
+                            let max_len =
+                                MAX_LAN_CONFIG_PAYLOAD_BYTES.min(limits.max_payload_bytes);
+                            if publish.payload.len() > max_len {
+                                warn!(
+                                    "oversized lan/config payload from {device_id} len={} max={max_len}",
+                                    publish.payload.len()
+                                );
+                                stats
+                                    .parse_errors
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            } else {
+                                match p1m5_lan::parse_lan_config(&publish.payload) {
+                                    Ok(sanitized) => {
+                                        let gateway_id = auth.resolve_ow_id(&device_id);
+                                        stats.record_lan_config(&gateway_id, &device_id, sanitized);
+                                    }
+                                    Err(e) => {
+                                        warn!(
+                                            "lan/config parse error from {device_id} topic={topic}: {e}"
+                                        );
+                                        stats
+                                            .parse_errors
+                                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    }
+                                }
+                            }
+                        }
+                        P1m5LanTopic::Other { .. } => {
+                            debug!(
+                                "ignoring unrecognized P1M5 LAN topic from {device_id}: {topic}"
+                            );
                         }
                     }
                 } else if publish.topic.contains("/data") || publish.topic.contains("/sys") {
