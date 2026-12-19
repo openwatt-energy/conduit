@@ -39,6 +39,14 @@ def _parse_uptime_secs(data: dict) -> int | None:
     return int(raw)
 
 
+def _extract_cumulative_values(data: dict) -> dict[str, int]:
+    return {
+        status_key: int(data[status_key])
+        for status_key, cfg in METRICS.items()
+        if cfg['type'] == 'cumulative' and status_key in data
+    }
+
+
 @dataclass
 class CumulativeState:
     """Tracks the anchored Cloud Monitoring startTime for CUMULATIVE metrics."""
@@ -48,6 +56,59 @@ class CumulativeState:
     last_end_epoch: int | None = None
     last_cumulative_values: dict[str, int] = field(default_factory=dict)
 
+    def _has_counter_dropped(self, current: dict[str, int]) -> bool:
+        return any(
+            key in self.last_cumulative_values
+            and value < self.last_cumulative_values[key]
+            for key, value in current.items()
+        )
+
+    def _reanchor_after_uptime_drop(
+        self,
+        uptime: int,
+        now_epoch: int,
+        prev_start: int,
+        prev_end: int,
+    ) -> int:
+        candidate = min(now_epoch - uptime, now_epoch - 1)
+        if candidate <= prev_start:
+            candidate = min(max(prev_start + 1, prev_end), now_epoch - 1)
+        return candidate
+
+    def _reanchor_after_counter_drop(
+        self,
+        uptime: int | None,
+        now_epoch: int,
+        prev_start: int,
+        prev_end: int,
+    ) -> int:
+        candidate = (
+            max(now_epoch - uptime, prev_end) if uptime is not None else prev_end
+        )
+        candidate = min(candidate, now_epoch - 1)
+        if candidate <= prev_start:
+            candidate = min(prev_start + 1, now_epoch - 1)
+        return candidate
+
+    def _record_scrape(
+        self,
+        start_epoch: int,
+        uptime: int | None,
+        now_epoch: int,
+        current_cumulative: dict[str, int],
+        *,
+        reset: bool,
+    ) -> int:
+        self.start_epoch = start_epoch
+        if uptime is not None:
+            self.last_uptime_secs = uptime
+        self.last_end_epoch = now_epoch
+        if reset:
+            self.last_cumulative_values = current_cumulative
+        else:
+            self.last_cumulative_values.update(current_cumulative)
+        return start_epoch
+
     def resolve_start_epoch(
         self,
         data: dict,
@@ -55,67 +116,52 @@ class CumulativeState:
         interval: int = INTERVAL,
     ) -> int:
         uptime = _parse_uptime_secs(data)
-        current_cumulative: dict[str, int] = {}
-        for status_key, cfg in METRICS.items():
-            if cfg['type'] == 'cumulative' and status_key in data:
-                current_cumulative[status_key] = int(data[status_key])
+        current_cumulative = _extract_cumulative_values(data)
 
         if self.start_epoch is None:
-            if uptime is not None:
-                start_epoch = min(now_epoch - uptime, now_epoch - 1)
-            else:
-                start_epoch = now_epoch - max(interval, 1)
-            self.start_epoch = start_epoch
-            self.last_uptime_secs = uptime
-            self.last_end_epoch = now_epoch
-            self.last_cumulative_values = current_cumulative
-            return start_epoch
+            initial_start = (
+                min(now_epoch - uptime, now_epoch - 1)
+                if uptime is not None
+                else now_epoch - max(interval, 1)
+            )
+            return self._record_scrape(
+                initial_start,
+                uptime,
+                now_epoch,
+                current_cumulative,
+                reset=True,
+            )
 
         prev_start = self.start_epoch
         prev_end = (
             self.last_end_epoch if self.last_end_epoch is not None else now_epoch - 1
         )
+        reset = False
 
-        uptime_dropped = (
+        if (
             uptime is not None
             and self.last_uptime_secs is not None
             and uptime < self.last_uptime_secs
-        )
-        counter_dropped = any(
-            key in self.last_cumulative_values
-            and value < self.last_cumulative_values[key]
-            for key, value in current_cumulative.items()
-        )
-
-        if uptime_dropped:
-            assert uptime is not None
-            candidate = min(now_epoch - uptime, now_epoch - 1)
-            if candidate <= prev_start:
-                candidate = min(max(prev_start + 1, prev_end), now_epoch - 1)
-            new_start = candidate
-        elif counter_dropped:
-            if uptime is not None:
-                candidate = max(now_epoch - uptime, prev_end)
-            else:
-                candidate = prev_end
-            candidate = min(candidate, now_epoch - 1)
-            if candidate <= prev_start:
-                candidate = min(prev_start + 1, now_epoch - 1)
-            new_start = candidate
+        ):
+            new_start = self._reanchor_after_uptime_drop(
+                uptime, now_epoch, prev_start, prev_end
+            )
+            reset = True
+        elif self._has_counter_dropped(current_cumulative):
+            new_start = self._reanchor_after_counter_drop(
+                uptime, now_epoch, prev_start, prev_end
+            )
+            reset = True
         else:
-            new_start = prev_start
-            if new_start >= now_epoch:
-                new_start = now_epoch - 1
+            new_start = min(prev_start, now_epoch - 1)
 
-        self.start_epoch = new_start
-        if uptime is not None:
-            self.last_uptime_secs = uptime
-        self.last_end_epoch = now_epoch
-        if uptime_dropped or counter_dropped:
-            self.last_cumulative_values = current_cumulative
-        else:
-            self.last_cumulative_values.update(current_cumulative)
-        return new_start
+        return self._record_scrape(
+            new_start,
+            uptime,
+            now_epoch,
+            current_cumulative,
+            reset=reset,
+        )
 
 
 _DEFAULT_STATE = CumulativeState()
@@ -247,7 +293,7 @@ def main() -> None:
             data = get_status()
             token = get_token()
             push_metrics(data, token, state=state)
-        except Exception as e:  # noqa: BLE001 - sidecar loop must never exit on scrape errors
+        except Exception as e:  # noqa: BLE001 - keep sidecar loop alive
             print(f'[{time.strftime("%H:%M:%S")}] scrape error: {e}')
         time.sleep(INTERVAL)
 

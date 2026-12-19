@@ -13,7 +13,8 @@ def _load_conduit_metrics():
         Path(__file__).resolve().parent.parent / 'scripts' / 'conduit-metrics.py'
     )
     spec = importlib_util.spec_from_file_location('conduit_metrics', script_path)
-    assert spec is not None and spec.loader is not None
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f'Unable to load module spec from {script_path}')
     module = importlib_util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -340,7 +341,8 @@ class TestConduitMetrics(unittest.TestCase):
 
     def test_ac1_3_restart_when_candidate_not_newer_advances_starttime(self):
         # Edge case: uptime_dropped triggers while candidate <= prev_start
-        # (e.g., clock stepped back slightly across a restart: now - uptime <= prev_start).
+        # (e.g., clock stepped back slightly across a restart:
+        # now - uptime <= prev_start).
         state = cm.CumulativeState()
         t1 = 1_700_001_000
         cm.build_time_series(
@@ -351,7 +353,8 @@ class TestConduitMetrics(unittest.TestCase):
         self.assertEqual(state.start_epoch, t1 - 100)
 
         # At t2 = t1 - 5 with uptime = 99 (< 100), candidate = t1 - 104 <= prev_start.
-        # Must advance past prev_start while keeping startTime < endTime (t1 - 6 < t1 - 5).
+        # Must advance past prev_start while keeping startTime < endTime
+        # (t1 - 6 < t1 - 5).
         s2 = cm.build_time_series(
             _sample_status(uptime_secs=99, messages=10),
             now_epoch=t1 - 5,
