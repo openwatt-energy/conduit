@@ -983,3 +983,242 @@ async fn ac9_e2e_downlink_3584b_set_lan_devices_and_split_tcp_varint_uplink() {
     assert_eq!(disc_resp["req_id"], "split_tcp_test");
     assert_eq!(disc_resp["devices"].as_array().unwrap().len(), 15);
 }
+
+#[tokio::test]
+async fn phase2a_e2e_http_telemetry_discovery_8_devices_and_upsert_delete_downlinks() {
+    let mut h = start_lan_harness(TEST_ADMIN_TOKEN, TEST_READ_TOKEN).await;
+    h.auth.update_registry(vec![
+        DeviceEntry::salt("P1850D1C"),
+        DeviceEntry::salt("P1M5_d4d4da850d1c"),
+    ]);
+
+    let mut p1 = mqtt_connect(h.mqtt_addr, "P1850D1C").await;
+
+    // 1. Tesla WC3 mixed bool/float/int telemetry + SolisEco boiler telemetry + HTTP offline pulses
+    mqtt_publish_qos1(
+        &mut p1,
+        1,
+        "P1M5/P1850D1C/lan/twc3_PGT12345678901/telemetry",
+        br#"{"ts":1001,"sub_id":"twc3_PGT12345678901","adapter":"tesla_wc3_http","ip":"10.13.20.30","online":true,"contactor_closed":true,"vehicle_connected":true,"session_s":3600,"grid_v":234.5,"grid_hz":50.01,"vehicle_current_a":16.0,"session_wh":11040,"evse_state":11,"total_wh":1254300}"#,
+    )
+    .await;
+    let r_twc = recv_reading(&mut h.influx_rx).await;
+    assert_eq!(r_twc.ow_id, "dev_twc3_PGT12345678901");
+    assert!(r_twc
+        .tags
+        .contains(&("adapter".to_string(), "tesla_wc3_http".to_string())));
+    let lp_twc = r_twc.to_line_protocol("p1_dongles");
+    assert!(lp_twc.contains("contactor_closed=true"));
+    assert!(lp_twc.contains("grid_v=234.5"));
+    assert!(lp_twc.contains("total_wh=1254300"));
+
+    mqtt_publish_qos1(
+        &mut p1,
+        2,
+        "P1M5/P1850D1C/lan/soliseco_6CC84019B7A8/telemetry",
+        br#"{"ts":1002,"sub_id":"soliseco_6CC84019B7A8","adapter":"soliseco_boiler_http","ip":"10.13.20.109","online":true,"power_w":1450,"temp_c":54.2,"state":"HEATING","boost":"DISABLED"}"#,
+    )
+    .await;
+    let r_sol = recv_reading(&mut h.influx_rx).await;
+    assert_eq!(r_sol.ow_id, "dev_soliseco_6CC84019B7A8");
+    assert!(r_sol
+        .tags
+        .contains(&("adapter".to_string(), "soliseco_boiler_http".to_string())));
+    let lp_sol = r_sol.to_line_protocol("p1_dongles");
+    assert!(lp_sol.contains("power_w=1450"));
+    assert!(lp_sol.contains("state=\"HEATING\""));
+
+    for (idx, err_code) in [(3u16, "http_redirect"), (4u16, "http_too_large")] {
+        let p = format!(
+            r#"{{"ts":1003,"sub_id":"twc3_PGT12345678901","adapter":"tesla_wc3_http","ip":"10.13.20.30","online":false,"err":"{err_code}"}}"#
+        );
+        mqtt_publish_qos1(
+            &mut p1,
+            idx,
+            "P1M5/P1850D1C/lan/twc3_PGT12345678901/telemetry",
+            p.as_bytes(),
+        )
+        .await;
+        let r_err = recv_reading(&mut h.influx_rx).await;
+        let lp_err = r_err.to_line_protocol("p1_dongles");
+        assert!(lp_err.contains("online=false"));
+        assert!(lp_err.contains(&format!("err=\"{err_code}\"")));
+    }
+
+    // 2. Tesla WC3 + SolisEco + Fronius discovery cached and served via GET /admin/lan-discovered
+    let disc = serde_json::json!({
+        "status": "ok",
+        "req_id": "phase2a_disc",
+        "deep": true,
+        "duration_ms": 18500,
+        "subnet": "10.13.20.0/24",
+        "truncated": false,
+        "ts": 1005,
+        "devices": [
+            {
+                "ip": "10.13.20.30",
+                "port": 80,
+                "proto": "tesla_wc3",
+                "http": true,
+                "serial": "PGT12345678901",
+                "part_number": "1529455-02-D",
+                "fw_version": "24.36.0+g529f6d73377a"
+            },
+            {
+                "ip": "10.13.20.109",
+                "port": 80,
+                "proto": "soliseco",
+                "http": true,
+                "model_name": "1P_Intraheat",
+                "serial": "6CC84019B7A8",
+                "fw_version": "v5.1.0-rc1-201"
+            },
+            {
+                "ip": "10.13.20.40",
+                "port": 80,
+                "proto": "fronius",
+                "http": true,
+                "api_version": 1,
+                "fw_version": "1.5-18"
+            }
+        ]
+    });
+    mqtt_publish_qos1(
+        &mut p1,
+        5,
+        "P1M5/P1850D1C/lan/discovered",
+        &serde_json::to_vec(&disc).unwrap(),
+    )
+    .await;
+
+    let disc_resp: serde_json::Value = h
+        .http
+        .get(format!("{}/admin/lan-discovered/P1850D1C", h.api_url))
+        .bearer_auth(TEST_READ_TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(disc_resp["devices"].as_array().unwrap().len(), 3);
+    assert_eq!(disc_resp["devices"][0]["proto"], "tesla_wc3");
+    assert_eq!(disc_resp["devices"][0]["part_number"], "1529455-02-D");
+    assert_eq!(disc_resp["devices"][1]["proto"], "soliseco");
+    assert_eq!(disc_resp["devices"][1]["model_name"], "1P_Intraheat");
+    assert_eq!(disc_resp["devices"][1]["fw_version"], "v5.1.0-rc1-201");
+    assert_eq!(disc_resp["devices"][2]["proto"], "fronius");
+    assert_eq!(disc_resp["devices"][2]["api_version"], 1);
+
+    // 3. 8-device upserted & deleted config snapshots served via GET /admin/lan-config
+    let mut cfg_devs = Vec::new();
+    for i in 0..8 {
+        cfg_devs.push(serde_json::json!({
+            "sub_id": format!("http_dev_{i:02}"),
+            "proto": "http_json",
+            "adapter": "tesla_wc3_http",
+            "ip": format!("10.13.20.{}", 30 + i),
+            "port": 80,
+            "interval_s": 15,
+            "endpoint_count": 1,
+            "field_count": 1,
+            "endpoints": ["/api/1/vitals"],
+            "fields": [[0, "grid_v", "num", 1, "grid_v"]]
+        }));
+    }
+    let cfg_upserted = serde_json::json!({
+        "status": "ok",
+        "event": "upserted",
+        "count": 8,
+        "devices": cfg_devs
+    });
+    mqtt_publish_qos1(
+        &mut p1,
+        6,
+        "P1M5/P1850D1C/lan/config",
+        &serde_json::to_vec(&cfg_upserted).unwrap(),
+    )
+    .await;
+
+    let cfg_resp: serde_json::Value = h
+        .http
+        .get(format!("{}/admin/lan-config/P1850D1C", h.api_url))
+        .bearer_auth(TEST_READ_TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cfg_resp["event"], "upserted");
+    assert_eq!(cfg_resp["count"], 8);
+    assert_eq!(cfg_resp["devices"].as_array().unwrap().len(), 8);
+    assert_eq!(cfg_resp["devices"][0]["proto"], "http_json");
+    assert_eq!(cfg_resp["devices"][0]["endpoints"][0], "/api/1/vitals");
+
+    let cfg_deleted = serde_json::json!({
+        "status": "ok",
+        "event": "deleted",
+        "count": 7,
+        "devices": &cfg_devs[1..]
+    });
+    mqtt_publish_qos1(
+        &mut p1,
+        7,
+        "P1M5/P1850D1C/lan/config",
+        &serde_json::to_vec(&cfg_deleted).unwrap(),
+    )
+    .await;
+    let cfg_del_resp: serde_json::Value = h
+        .http
+        .get(format!("{}/admin/lan-config/P1850D1C", h.api_url))
+        .bearer_auth(TEST_READ_TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cfg_del_resp["event"], "deleted");
+    assert_eq!(cfg_del_resp["count"], 7);
+
+    // 4. upsert_lan_device & delete_lan_device downlinks via POST /command/:device_id
+    let mut rbuf = BytesMut::with_capacity(4096);
+    for cmd_payload in [
+        serde_json::json!({
+            "cmd": "upsert_lan_device",
+            "device": {
+                "sub_id": "twc3_PGT12345678901",
+                "proto": "http_json",
+                "adapter": "tesla_wc3_http",
+                "ip": "10.13.20.30",
+                "port": 80,
+                "interval_s": 15,
+                "endpoints": ["/api/1/vitals"],
+                "fields": [[0, "grid_v", "num", 1, "grid_v"]]
+            }
+        }),
+        serde_json::json!({
+            "cmd": "delete_lan_device",
+            "sub_id": "twc3_PGT12345678901"
+        }),
+    ] {
+        let resp = h
+            .http
+            .post(format!("{}/command/P1850D1C", h.api_url))
+            .bearer_auth(TEST_ADMIN_TOKEN)
+            .json(&serde_json::json!({ "qos": 1, "payload": cmd_payload }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        match read_next_packet(&mut p1, &mut rbuf).await {
+            Packet::Publish(p) => {
+                assert_eq!(p.topic, "P1M5/P1850D1C/cmd");
+                let decoded: serde_json::Value = serde_json::from_slice(&p.payload).unwrap();
+                assert_eq!(decoded, cmd_payload);
+            }
+            other => panic!("expected Publish, got {other:?}"),
+        }
+    }
+}

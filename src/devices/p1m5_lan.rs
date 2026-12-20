@@ -32,10 +32,16 @@ pub const MAX_LAN_GATEWAYS: usize = 1024;
 pub const MAX_LAN_DISCOVERED_DEVICES: usize = 32;
 
 /// Maximum configured LAN devices retained per gateway config snapshot.
-pub const MAX_LAN_CONFIG_DEVICES: usize = 4;
+pub const MAX_LAN_CONFIG_DEVICES: usize = 8;
 
 /// Maximum register definitions retained per configured LAN device.
 pub const MAX_LAN_CONFIG_REGS_PER_DEVICE: usize = 16;
+
+/// Maximum HTTP endpoints retained per configured LAN HTTP device.
+pub const MAX_LAN_CONFIG_ENDPOINTS_PER_DEVICE: usize = 3;
+
+/// Maximum HTTP field mappings retained per configured LAN HTTP device.
+pub const MAX_LAN_CONFIG_FIELDS_PER_DEVICE: usize = 16;
 
 /// Maximum characters retained in sanitized `lan_config.detail`.
 pub const MAX_LAN_CONFIG_DETAIL_CHARS: usize = 128;
@@ -57,12 +63,32 @@ pub const ALLOWED_LAN_ADAPTERS: &[&str] = &[
     "sunspec_modbus_tcp",
     "soliseco_modbus_tcp",
     "p1m5_lan_http",
+    "tesla_wc3_http",
+    "soliseco_boiler_http",
+    "soliseco_http",
+    "fronius_solar_api",
+    "alfen_modbus_tcp",
+    "peblar_modbus_tcp",
+    "huawei_modbus_tcp",
+    "goodwe_modbus_tcp",
+    "sungrow_modbus_tcp",
 ];
 
 const ALLOWED_DISCOVERED_STATUSES: &[&str] = &["ok", "busy", "rate_limited", "wifi_disconnected"];
-const ALLOWED_DISCOVERED_PROTOS: &[&str] = &["sma", "sunspec", "modbus_tcp", "http"];
+const ALLOWED_DISCOVERED_PROTOS: &[&str] = &[
+    "sma",
+    "sunspec",
+    "modbus_tcp",
+    "http",
+    "tesla_wc3",
+    "soliseco",
+    "fronius",
+];
 const ALLOWED_CONFIG_STATUSES: &[&str] = &["ok", "error"];
-const ALLOWED_CONFIG_EVENTS: &[&str] = &["get", "set", "cleared", "ip_healed"];
+const ALLOWED_CONFIG_EVENTS: &[&str] =
+    &["get", "set", "upserted", "deleted", "cleared", "ip_healed"];
+const ALLOWED_CONFIG_PROTOS: &[&str] = &["modbus_tcp", "http_json"];
+const ALLOWED_HTTP_FIELD_TYPES: &[&str] = &["num", "bool", "str"];
 
 /// Parsed route for an incoming `P1M5/{p1_id}/lan/...` PUBLISH topic.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -187,9 +213,63 @@ pub fn is_valid_rfc1918_subnet(s: &str) -> bool {
     matches!(prefix_part.parse::<u8>(), Ok(8..=32))
 }
 
-/// Allowed LAN TCP port (`502` Modbus TCP or unprivileged `>= 1024`).
+/// Allowed LAN TCP port (`80` local HTTP, `502` Modbus TCP, or unprivileged `>= 1024`).
 pub fn is_allowed_lan_port(port: u16) -> bool {
-    port == 502 || port >= 1024
+    port == 80 || port == 502 || port >= 1024
+}
+
+/// Validate local HTTP request path: `^/[a-zA-Z0-9/_.-]{1,64}$`, no `..`, no `//`.
+pub fn is_valid_http_path(s: &str) -> bool {
+    if !s.starts_with('/') || !(2..=65).contains(&s.len()) {
+        return false;
+    }
+    if s.contains("..") || s.contains("//") {
+        return false;
+    }
+    s.as_bytes()[1..]
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'.' | b'-'))
+}
+
+/// Validate dot-separated JSON extraction path: 1..=35 bytes, 1..=6 non-empty `[a-zA-Z0-9_-]` segments.
+pub fn is_valid_json_path(s: &str) -> bool {
+    if !(1..=35).contains(&s.len()) {
+        return false;
+    }
+    let mut seg_count = 0usize;
+    for seg in s.split('.') {
+        seg_count += 1;
+        if seg.is_empty()
+            || seg_count > 6
+            || !seg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return false;
+        }
+    }
+    seg_count >= 1
+}
+
+/// Validate discovery `model_name`: `^[a-zA-Z0-9_ .-]{1,32}$`.
+pub fn is_valid_model_name(s: &str) -> bool {
+    (1..=32).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b' '))
+}
+
+/// Validate discovery `part_number`: `^[a-zA-Z0-9_.-]{1,32}$`.
+pub fn is_valid_part_number(s: &str) -> bool {
+    (1..=32).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
+/// Validate discovery `fw_version`: `^[a-zA-Z0-9_.+-]{1,32}$`.
+pub fn is_valid_fw_version(s: &str) -> bool {
+    (1..=32).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'+' | b'-'))
 }
 
 fn sanitize_detail(raw: &str) -> String {
@@ -364,9 +444,19 @@ pub struct LanDiscoveredDevice {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub modbus: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub http: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub model_id: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub serial: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub part_number: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fw_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_version: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sunspec: Option<bool>,
 }
@@ -480,15 +570,35 @@ fn parse_discovered_device(val: &serde_json::Value) -> Option<LanDiscoveredDevic
         .and_then(|v| v.as_u64())
         .and_then(|n| u8::try_from(n).ok());
     let modbus = obj.get("modbus").and_then(|v| v.as_bool());
+    let http = obj.get("http").and_then(|v| v.as_bool());
     let model_id = obj
         .get("model_id")
         .and_then(|v| v.as_u64())
         .and_then(|n| u32::try_from(n).ok());
+    let model_name = obj
+        .get("model_name")
+        .and_then(|v| v.as_str())
+        .filter(|s| is_valid_model_name(s))
+        .map(str::to_string);
     let serial = obj
         .get("serial")
         .and_then(|v| v.as_str())
         .filter(|s| is_valid_serial(s, false))
         .map(str::to_string);
+    let part_number = obj
+        .get("part_number")
+        .and_then(|v| v.as_str())
+        .filter(|s| is_valid_part_number(s))
+        .map(str::to_string);
+    let fw_version = obj
+        .get("fw_version")
+        .and_then(|v| v.as_str())
+        .filter(|s| is_valid_fw_version(s))
+        .map(str::to_string);
+    let api_version = obj
+        .get("api_version")
+        .and_then(|v| v.as_u64())
+        .and_then(|n| u32::try_from(n).ok());
     let sunspec = obj.get("sunspec").and_then(|v| v.as_bool());
 
     Some(LanDiscoveredDevice {
@@ -497,8 +607,13 @@ fn parse_discovered_device(val: &serde_json::Value) -> Option<LanDiscoveredDevic
         proto: proto.to_string(),
         unit_id,
         modbus,
+        http,
         model_id,
+        model_name,
         serial,
+        part_number,
+        fw_version,
+        api_version,
         sunspec,
     })
 }
@@ -581,10 +696,15 @@ pub fn parse_lan_discovered(payload: &[u8]) -> Result<LanDiscoveredPayload, Stri
 /// Validated Modbus register tuple `[fc, addr, count, type, scale, key]`.
 pub type LanConfigRegisterTuple = (u8, u16, u8, String, f64, String);
 
+/// Validated HTTP JSON field mapping tuple `[ep_idx, json_path, type, scale, key]`.
+pub type LanConfigHttpFieldTuple = (u8, String, String, f64, String);
+
 /// Sanitized single device entry from `P1M5/{p1_id}/lan/config`.
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct LanConfigDevice {
     pub sub_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proto: Option<String>,
     pub adapter: String,
     pub ip: String,
     pub port: u16,
@@ -597,9 +717,17 @@ pub struct LanConfigDevice {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reg_count: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub endpoint_count: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub field_count: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub fails: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub regs: Option<Vec<LanConfigRegisterTuple>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub endpoints: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fields: Option<Vec<LanConfigHttpFieldTuple>>,
 }
 
 /// Sanitized payload from `P1M5/{p1_id}/lan/config`.
@@ -653,6 +781,33 @@ fn parse_config_reg_tuple(val: &serde_json::Value) -> Option<LanConfigRegisterTu
     Some((fc, addr, count, reg_type, scale, key))
 }
 
+fn parse_config_http_field_tuple(val: &serde_json::Value) -> Option<LanConfigHttpFieldTuple> {
+    let arr = val.as_array()?;
+    if arr.len() != 5 {
+        return None;
+    }
+    let ep_idx = arr[0]
+        .as_u64()
+        .and_then(|n| u8::try_from(n).ok())
+        .filter(|&idx| usize::from(idx) < MAX_LAN_CONFIG_ENDPOINTS_PER_DEVICE)?;
+    let json_path = arr[1]
+        .as_str()
+        .filter(|s| is_valid_json_path(s))?
+        .to_string();
+    let field_type = arr[2]
+        .as_str()
+        .filter(|s| ALLOWED_HTTP_FIELD_TYPES.contains(s))?
+        .to_string();
+    let scale = arr[3]
+        .as_f64()
+        .filter(|f| f.is_finite() && *f != 0.0 && (field_type == "num" || *f == 1.0))?;
+    let key = arr[4]
+        .as_str()
+        .filter(|s| is_valid_field_key(s))?
+        .to_string();
+    Some((ep_idx, json_path, field_type, scale, key))
+}
+
 fn parse_config_device(val: &serde_json::Value) -> Option<LanConfigDevice> {
     let obj = val.as_object()?;
     let sub_id = obj.get("sub_id").and_then(|v| v.as_str())?;
@@ -660,6 +815,12 @@ fn parse_config_device(val: &serde_json::Value) -> Option<LanConfigDevice> {
         warn!(sub_id = %sub_id, "skipping lan/config device with invalid sub_id");
         return None;
     }
+
+    let proto = obj
+        .get("proto")
+        .and_then(|v| v.as_str())
+        .filter(|s| ALLOWED_CONFIG_PROTOS.contains(s))
+        .map(str::to_string);
 
     let adapter = obj.get("adapter").and_then(|v| v.as_str())?;
     if !is_valid_adapter_syntax(adapter) {
@@ -705,6 +866,16 @@ fn parse_config_device(val: &serde_json::Value) -> Option<LanConfigDevice> {
         .get("reg_count")
         .and_then(|v| v.as_u64())
         .and_then(|n| u8::try_from(n).ok());
+    let endpoint_count = obj
+        .get("endpoint_count")
+        .and_then(|v| v.as_u64())
+        .and_then(|n| u8::try_from(n).ok())
+        .filter(|&c| usize::from(c) <= MAX_LAN_CONFIG_ENDPOINTS_PER_DEVICE);
+    let field_count = obj
+        .get("field_count")
+        .and_then(|v| v.as_u64())
+        .and_then(|n| u8::try_from(n).ok())
+        .filter(|&c| usize::from(c) <= MAX_LAN_CONFIG_FIELDS_PER_DEVICE);
     let fails = obj
         .get("fails")
         .and_then(|v| v.as_u64())
@@ -716,9 +887,24 @@ fn parse_config_device(val: &serde_json::Value) -> Option<LanConfigDevice> {
             .take(MAX_LAN_CONFIG_REGS_PER_DEVICE)
             .collect::<Vec<_>>()
     });
+    let endpoints = obj.get("endpoints").and_then(|v| v.as_array()).map(|arr| {
+        arr.iter()
+            .filter_map(|v| v.as_str())
+            .filter(|s| is_valid_http_path(s))
+            .take(MAX_LAN_CONFIG_ENDPOINTS_PER_DEVICE)
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    });
+    let fields = obj.get("fields").and_then(|v| v.as_array()).map(|arr| {
+        arr.iter()
+            .filter_map(parse_config_http_field_tuple)
+            .take(MAX_LAN_CONFIG_FIELDS_PER_DEVICE)
+            .collect::<Vec<_>>()
+    });
 
     Some(LanConfigDevice {
         sub_id: sub_id.to_string(),
+        proto,
         adapter: adapter.to_string(),
         ip: ip.to_string(),
         port,
@@ -726,8 +912,12 @@ fn parse_config_device(val: &serde_json::Value) -> Option<LanConfigDevice> {
         interval_s,
         serial,
         reg_count,
+        endpoint_count,
+        field_count,
         fails,
         regs,
+        endpoints,
+        fields,
     })
 }
 
@@ -1357,11 +1547,11 @@ mod tests {
         assert!(is_printable_ascii(&detail));
         assert!(detail.starts_with("badcontrol "));
 
-        // Config snapshot with 5 devices (cap 4), 1 invalid IP skipped, valid regs
+        // Config snapshot with 9 valid devices (cap 8), 1 invalid IP skipped, valid regs
         let snap = serde_json::json!({
             "status": "ok",
             "event": "ip_healed",
-            "count": 4,
+            "count": 8,
             "free_heap": 120000,
             "regs_omitted": false,
             "devices": [
@@ -1389,21 +1579,216 @@ mod tests {
                 {"sub_id": "sma_0002", "adapter": "sma_modbus_tcp", "ip": "192.168.1.43", "port": 502},
                 {"sub_id": "sma_0003", "adapter": "sma_modbus_tcp", "ip": "192.168.1.44", "port": 502},
                 {"sub_id": "sma_0004", "adapter": "sma_modbus_tcp", "ip": "192.168.1.45", "port": 502},
-                {"sub_id": "sma_0005", "adapter": "sma_modbus_tcp", "ip": "192.168.1.46", "port": 502}
+                {"sub_id": "sma_0005", "adapter": "sma_modbus_tcp", "ip": "192.168.1.46", "port": 502},
+                {"sub_id": "sma_0006", "adapter": "sma_modbus_tcp", "ip": "192.168.1.47", "port": 502},
+                {"sub_id": "sma_0007", "adapter": "sma_modbus_tcp", "ip": "192.168.1.48", "port": 502},
+                {"sub_id": "sma_0008", "adapter": "sma_modbus_tcp", "ip": "192.168.1.49", "port": 502},
+                {"sub_id": "sma_0009", "adapter": "sma_modbus_tcp", "ip": "192.168.1.50", "port": 502}
             ]
         });
         let parsed = parse_lan_config(&serde_json::to_vec(&snap).unwrap()).unwrap();
         assert_eq!(parsed.event, "ip_healed");
         let devs = parsed.devices.unwrap();
-        assert_eq!(devs.len(), 4);
+        assert_eq!(devs.len(), 8);
         assert_eq!(devs[0].sub_id, "sma_0001");
         assert_eq!(devs[0].regs.as_ref().unwrap().len(), 2);
-        assert_eq!(devs[3].sub_id, "sma_0004");
+        assert_eq!(devs[7].sub_id, "sma_0008");
 
-        // Invalid status / event / count > 4 rejected
+        // Invalid status / event / count > 8 rejected
         assert!(parse_lan_config(br#"{"status":"unknown","event":"get"}"#).is_err());
         assert!(parse_lan_config(br#"{"status":"ok","event":"hacked"}"#).is_err());
-        assert!(parse_lan_config(br#"{"status":"ok","event":"set","count":5}"#).is_err());
+        assert!(parse_lan_config(br#"{"status":"ok","event":"set","count":9}"#).is_err());
+    }
+
+    #[test]
+    fn test_phase2a_port80_adapters_discovery_and_http_config() {
+        // Port allowlist: 80, 502, >= 1024 allowed; privileged ports rejected
+        assert!(is_allowed_lan_port(80));
+        assert!(is_allowed_lan_port(502));
+        assert!(is_allowed_lan_port(1024));
+        assert!(is_allowed_lan_port(8080));
+        for bad_port in [0, 22, 53, 79, 81, 443, 445, 501, 503, 1023] {
+            assert!(
+                !is_allowed_lan_port(bad_port),
+                "port {bad_port} must be disallowed"
+            );
+        }
+
+        // HTTP path & JSON path validators
+        assert!(is_valid_http_path("/api/1/vitals"));
+        assert!(is_valid_http_path("/readings"));
+        assert!(is_valid_http_path(
+            "/solar_api/v1/GetPowerFlowRealtimeData.fcgi"
+        ));
+        for bad_path in [
+            "",
+            "/",
+            "api/1/vitals",
+            "/api/../etc/passwd",
+            "/api//vitals",
+            "/api/1/vitals?key=secret",
+            "/api/1/vitals#frag",
+            "/api/%2e%2e",
+            "/api/bad space",
+            &format!("/{}", "a".repeat(65)),
+        ] {
+            assert!(!is_valid_http_path(bad_path), "path must fail: {bad_path}");
+        }
+
+        assert!(is_valid_json_path("contactor_closed"));
+        assert!(is_valid_json_path("Body.Data.Site.P_PV"));
+        assert!(is_valid_json_path("a.b.c.d.e.f"));
+        for bad_jp in [
+            "",
+            ".leading",
+            "trailing.",
+            "a..b",
+            "items[0].w",
+            "a.b.c.d.e.f.g",
+            &"a".repeat(36),
+        ] {
+            assert!(!is_valid_json_path(bad_jp), "json_path must fail: {bad_jp}");
+        }
+
+        // Phase 2A/2B adapters accepted verbatim
+        for adapter in [
+            "tesla_wc3_http",
+            "soliseco_boiler_http",
+            "soliseco_http",
+            "fronius_solar_api",
+            "alfen_modbus_tcp",
+            "peblar_modbus_tcp",
+            "huawei_modbus_tcp",
+            "goodwe_modbus_tcp",
+            "sungrow_modbus_tcp",
+        ] {
+            let p = format!(r#"{{"online":true,"adapter":"{adapter}"}}"#);
+            let r = parse_lan_telemetry("dev_0001", "ow_aabbccddeeff", p.as_bytes(), 100).unwrap();
+            assert!(
+                r.tags
+                    .contains(&("adapter".to_string(), adapter.to_string())),
+                "adapter {adapter} should not fall back"
+            );
+        }
+
+        // Discovery: Tesla WC3, SolisEco, Fronius + bad metadata filtered out
+        let disc = serde_json::json!({
+            "status": "ok",
+            "req_id": "http_scan_1",
+            "deep": true,
+            "duration_ms": 12000,
+            "subnet": "10.13.20.0/24",
+            "devices": [
+                {
+                    "ip": "10.13.20.30",
+                    "port": 80,
+                    "proto": "tesla_wc3",
+                    "http": true,
+                    "serial": "PGT12345678901",
+                    "part_number": "1529455-02-D",
+                    "fw_version": "24.36.0+g529f6d73377a"
+                },
+                {
+                    "ip": "10.13.20.109",
+                    "port": 80,
+                    "proto": "soliseco",
+                    "http": true,
+                    "model_name": "1P_Intraheat",
+                    "serial": "6CC84019B7A8",
+                    "fw_version": "v5.1.0-rc1-201"
+                },
+                {
+                    "ip": "10.13.20.40",
+                    "port": 80,
+                    "proto": "fronius",
+                    "http": true,
+                    "api_version": 1,
+                    "fw_version": "1.5-18",
+                    "part_number": "bad\npart",
+                    "model_name": "bad$model"
+                }
+            ]
+        });
+        let parsed_disc = parse_lan_discovered(&serde_json::to_vec(&disc).unwrap()).unwrap();
+        assert_eq!(parsed_disc.devices.len(), 3);
+        assert_eq!(parsed_disc.devices[0].proto, "tesla_wc3");
+        assert_eq!(parsed_disc.devices[0].port, 80);
+        assert_eq!(parsed_disc.devices[0].http, Some(true));
+        assert_eq!(
+            parsed_disc.devices[0].part_number.as_deref(),
+            Some("1529455-02-D")
+        );
+        assert_eq!(
+            parsed_disc.devices[0].fw_version.as_deref(),
+            Some("24.36.0+g529f6d73377a")
+        );
+        assert_eq!(parsed_disc.devices[1].proto, "soliseco");
+        assert_eq!(
+            parsed_disc.devices[1].model_name.as_deref(),
+            Some("1P_Intraheat")
+        );
+        assert_eq!(
+            parsed_disc.devices[1].serial.as_deref(),
+            Some("6CC84019B7A8")
+        );
+        assert_eq!(
+            parsed_disc.devices[1].fw_version.as_deref(),
+            Some("v5.1.0-rc1-201")
+        );
+        assert_eq!(parsed_disc.devices[2].proto, "fronius");
+        assert_eq!(parsed_disc.devices[2].api_version, Some(1));
+        assert_eq!(parsed_disc.devices[2].part_number, None);
+        assert_eq!(parsed_disc.devices[2].model_name, None);
+
+        // Config snapshot: upserted & deleted events + HTTP device endpoints & fields sanitization
+        let upsert_snap = serde_json::json!({
+            "status": "ok",
+            "event": "upserted",
+            "count": 1,
+            "devices": [{
+                "sub_id": "twc3_PGT12345678901",
+                "proto": "http_json",
+                "adapter": "tesla_wc3_http",
+                "ip": "10.13.20.30",
+                "port": 80,
+                "interval_s": 15,
+                "serial": "PGT12345678901",
+                "endpoint_count": 2,
+                "field_count": 3,
+                "endpoints": ["/api/1/vitals", "/api/1/lifetime", "/bad/../path"],
+                "fields": [
+                    [0, "contactor_closed", "bool", 1, "contactor_closed"],
+                    [0, "grid_v", "num", 1, "grid_v"],
+                    [1, "energy_wh", "num", 1, "total_wh"],
+                    [3, "bad_ep_idx", "num", 1, "bad_ep"],
+                    [0, "bad..path", "num", 1, "bad_jp"],
+                    [0, "ok_path", "badtype", 1, "bad_ty"],
+                    [0, "ok_path", "bool", 2, "bad_bool_scale"]
+                ]
+            }]
+        });
+        let parsed_up = parse_lan_config(&serde_json::to_vec(&upsert_snap).unwrap()).unwrap();
+        assert_eq!(parsed_up.event, "upserted");
+        let udev = &parsed_up.devices.unwrap()[0];
+        assert_eq!(udev.proto.as_deref(), Some("http_json"));
+        assert_eq!(udev.port, 80);
+        assert_eq!(udev.endpoint_count, Some(2));
+        assert_eq!(udev.field_count, Some(3));
+        assert_eq!(
+            udev.endpoints.as_deref(),
+            Some(&["/api/1/vitals".to_string(), "/api/1/lifetime".to_string()][..])
+        );
+        assert_eq!(udev.fields.as_ref().unwrap().len(), 3);
+
+        let del_snap = serde_json::json!({
+            "status": "ok",
+            "event": "deleted",
+            "count": 0,
+            "devices": []
+        });
+        let parsed_del = parse_lan_config(&serde_json::to_vec(&del_snap).unwrap()).unwrap();
+        assert_eq!(parsed_del.event, "deleted");
+        assert_eq!(parsed_del.count, Some(0));
     }
 
     #[test]
