@@ -103,6 +103,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
+    // Spawn OCPP 1.6-J Central System listener if enabled
+    if config.ocpp.enabled {
+        let auth = auth.clone();
+        let influx_tx = influx.sender();
+        let identities = config.ocpp.identities.clone();
+        let addr = config.ocpp.addr;
+        let idle_timeout_secs = config.ocpp.idle_timeout_secs;
+
+        tokio::spawn(async move {
+            let registry = conduitd::ocpp::IdentityRegistry::new(Some(auth), identities);
+            if let Err(e) = conduitd::ocpp::listener::run_ocpp_listener(
+                addr,
+                registry,
+                influx_tx,
+                idle_timeout_secs,
+            )
+            .await
+            {
+                tracing::error!("OCPP listener error: {e}");
+            }
+        });
+    }
+
     // HTTP API token diagnostics (never log token values or prefixes)
     if config.api.admin_token.is_empty() {
         tracing::warn!(

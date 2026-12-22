@@ -1,0 +1,31 @@
+{
+  "driver_id": "autel_maxicharger_ocpp16j",
+  "category": "ev_charger",
+  "transport": "ocpp_central_system",
+  "capabilities": ["switch", "power_meter", "energy_meter", "set_amps"],
+  "supported_models": ["MaxiCharger AC Wallbox (7.4 kW)"],
+  "status": "beta",
+  "setup_schema": {
+    "type": "object",
+    "required": ["ocpp_endpoint_url", "charge_point_identity"],
+    "properties": {
+      "ocpp_endpoint_url": {
+        "type": "string",
+        "format": "uri",
+        "pattern": "^wss://",
+        "description": "OpenWatt OCPP Central System base URL (charger appends its identity)."
+      },
+      "charge_point_identity": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9_-]{1,64}$",
+        "description": "Issued charge point identity; defaults to the charger serial number."
+      },
+      "authorization_key": {
+        "type": "string",
+        "pattern": "^[0-9a-fA-F]{40}$",
+        "description": "Optional OCPP 1.6-J 20-byte authorization key as 40 hex chars (Security Profile 2)."
+      }
+    }
+  },
+  "docs_slug": "autel-maxicharger-ocpp16j"
+}

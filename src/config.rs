@@ -9,6 +9,7 @@ pub struct Config {
     pub influx: InfluxConfig,
     pub api: ApiConfig,
     pub registry: RegistryConfig,
+    pub ocpp: OcppConfig,
     pub limits: LimitsConfig,
 }
 
@@ -52,6 +53,15 @@ pub struct RegistryConfig {
     pub url: String,
     pub api_key: String,
     pub reload_interval_secs: Option<u64>,
+}
+
+#[derive(Clone, Debug)]
+pub struct OcppConfig {
+    pub enabled: bool,
+    pub addr: SocketAddr,
+    /// Static charge point identity allowlist (comma-separated in env).
+    pub identities: Vec<String>,
+    pub idle_timeout_secs: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -124,6 +134,19 @@ impl Config {
                 api_key: env_str("CONDUIT_REGISTRY_API_KEY", ""),
                 reload_interval_secs: env_opt("CONDUIT_REGISTRY_RELOAD_SECS")
                     .map(|s| s.parse().unwrap_or(300)),
+            },
+            ocpp: OcppConfig {
+                enabled: env_bool("CONDUIT_OCPP_ENABLED", false),
+                addr: env_str("CONDUIT_OCPP_ADDR", "0.0.0.0:8087")
+                    .parse()
+                    .map_err(|e| format!("CONDUIT_OCPP_ADDR: {e}"))?,
+                identities: env_str("CONDUIT_OCPP_IDENTITIES", "")
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect(),
+                idle_timeout_secs: env_u64("CONDUIT_OCPP_IDLE_TIMEOUT_SECS", 300),
             },
             limits: LimitsConfig {
                 max_connections: env_usize("CONDUIT_MAX_CONNECTIONS", 50_000),
