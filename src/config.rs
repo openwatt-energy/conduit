@@ -137,7 +137,7 @@ impl Config {
             },
             ocpp: OcppConfig {
                 enabled: env_bool("CONDUIT_OCPP_ENABLED", false),
-                addr: env_str("CONDUIT_OCPP_ADDR", "0.0.0.0:8087")
+                addr: env_str("CONDUIT_OCPP_ADDR", "127.0.0.1:8087")
                     .parse()
                     .map_err(|e| format!("CONDUIT_OCPP_ADDR: {e}"))?,
                 identities: env_str("CONDUIT_OCPP_IDENTITIES", "")
