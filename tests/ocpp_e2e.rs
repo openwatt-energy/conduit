@@ -272,3 +272,135 @@ async fn test_missing_subprotocol_handshakes_then_closes() {
         }
     }
 }
+
+/// Send a masked binary frame (client -> server) to exercise the ignored
+/// binary-frame path.
+async fn send_binary(stream: &mut TcpStream, payload: &[u8]) {
+    let mut frame = Vec::with_capacity(payload.len() + 10);
+    frame.push(0x82); // FIN + binary opcode
+    let len = payload.len();
+    if len < 126 {
+        frame.push(0x80 | (len as u8));
+    } else {
+        frame.push(0x80 | 126);
+        frame.extend_from_slice(&(len as u16).to_be_bytes());
+    }
+    frame.extend_from_slice(&MASK_KEY);
+    for (i, b) in payload.iter().enumerate() {
+        frame.push(b ^ MASK_KEY[i % 4]);
+    }
+    stream.write_all(&frame).await.unwrap();
+}
+
+#[tokio::test]
+async fn test_malformed_unknown_and_calls_error_frames_do_not_drop_socket() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, _rx) = mpsc::channel(8);
+    let registry = IdentityRegistry::from_static(vec!["SN123".to_string()]);
+    tokio::spawn(async move {
+        let _ = listener::run(listener, registry, tx, 30).await;
+    });
+
+    let mut stream = connect(addr).await;
+    let (code, proto) = handshake(&mut stream, "/ocpp1.6/SN123", Some("ocpp1.6")).await;
+    assert_eq!(code, 101);
+    assert_eq!(proto, "ocpp1.6");
+
+    // 1. Malformed JSON text frame -> ignored, socket stays open.
+    send_text(&mut stream, "this is not json").await;
+    // 2. JSON that isn't an array -> ignored.
+    send_text(&mut stream, "{\"hello\":1}").await;
+    // 3. Inbound CALLERROR (type 4) -> ignored, no response.
+    send_text(
+        &mut stream,
+        "[4, \"err-1\", \"NotSupported\", \"nope\", {}]",
+    )
+    .await;
+    // 4. Inbound CALLRESULT (type 3) -> ignored, no response.
+    send_text(&mut stream, "[3, \"res-1\", {}]").await;
+    // 5. Unknown message type id (type 9) -> ignored.
+    send_text(&mut stream, "[9, \"id-9\", \"whatever\"]").await;
+    // 6. Binary frame -> ignored.
+    send_binary(&mut stream, b"\x01\x02\x03").await;
+
+    // The socket must still be alive: a valid Heartbeat is answered.
+    send_text(&mut stream, "[2, \"hb-after-garbage\", \"Heartbeat\", {}]").await;
+    let (id, payload) = call_result(&mut stream).await;
+    assert_eq!(id, "hb-after-garbage");
+    assert!(payload["currentTime"].is_string());
+}
+
+#[tokio::test]
+async fn test_concurrent_sessions_have_isolated_ow_ids_and_transactions() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, mut rx) = mpsc::channel(64);
+    let registry =
+        IdentityRegistry::from_static(vec!["CHARGER_A".to_string(), "CHARGER_B".to_string()]);
+    tokio::spawn(async move {
+        let _ = listener::run(listener, registry, tx, 30).await;
+    });
+
+    let mut a = connect(addr).await;
+    let mut b = connect(addr).await;
+    for (stream, identity) in [(&mut a, "CHARGER_A"), (&mut b, "CHARGER_B")] {
+        let (code, proto) =
+            handshake(stream, &format!("/ocpp1.6/{identity}"), Some("ocpp1.6")).await;
+        assert_eq!(code, 101, "identity={identity}");
+        assert_eq!(proto, "ocpp1.6");
+    }
+
+    // Each connection allocates transaction ids independently: both start at 1.
+    for (stream, tag) in [(&mut a, "TAG_A"), (&mut b, "TAG_B")] {
+        let start = serde_json::json!([2, format!("st-{tag}"), "StartTransaction", {
+            "connectorId": 1, "idTag": tag, "meterStart": 1000
+        }]);
+        send_text(stream, &start.to_string()).await;
+        let (_, payload) = call_result(stream).await;
+        assert_eq!(payload["transactionId"], 1, "tag={tag}");
+        assert_eq!(payload["idTagInfo"]["status"], "Accepted");
+    }
+
+    // Drain and assert each charger's telemetry carries its own ow_id.
+    let mut points: Vec<ParsedReading> = Vec::new();
+    while let Ok(Some(p)) = timeout(Duration::from_secs(1), rx.recv()).await {
+        points.push(p);
+    }
+    let ow_ids: std::collections::HashSet<&str> = points.iter().map(|p| p.ow_id.as_str()).collect();
+    assert!(ow_ids.contains("dev_CHARGER_A"), "got {ow_ids:?}");
+    assert!(ow_ids.contains("dev_CHARGER_B"), "got {ow_ids:?}");
+    // No cross-contamination: every point belongs to exactly one of the two.
+    for p in &points {
+        assert!(
+            p.ow_id == "dev_CHARGER_A" || p.ow_id == "dev_CHARGER_B",
+            "unexpected ow_id {}",
+            p.ow_id
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_duplicate_message_ids_are_acked_independently() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, _rx) = mpsc::channel(8);
+    let registry = IdentityRegistry::from_static(vec!["SN123".to_string()]);
+    tokio::spawn(async move {
+        let _ = listener::run(listener, registry, tx, 30).await;
+    });
+
+    let mut stream = connect(addr).await;
+    let (code, _) = handshake(&mut stream, "/ocpp1.6/SN123", Some("ocpp1.6")).await;
+    assert_eq!(code, 101);
+
+    // Two CALLs sharing the same message id must both receive a CALLRESULT.
+    send_text(&mut stream, "[2, \"dup\", \"Heartbeat\", {}]").await;
+    send_text(&mut stream, "[2, \"dup\", \"Heartbeat\", {}]").await;
+    let (id1, p1) = call_result(&mut stream).await;
+    let (id2, p2) = call_result(&mut stream).await;
+    assert_eq!(id1, "dup");
+    assert_eq!(id2, "dup");
+    assert!(p1["currentTime"].is_string());
+    assert!(p2["currentTime"].is_string());
+}

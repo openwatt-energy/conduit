@@ -525,4 +525,215 @@ mod tests {
             assert!(handled.readings.is_empty());
         }
     }
+
+    #[test]
+    fn test_meter_values_missing_and_malformed_sampled_values() {
+        let mut s = session();
+        let payload = serde_json::json!({
+            "meterValue": [{
+                "sampledValue": [
+                    // Missing `value` -> skipped.
+                    {"measurand": "Power.Active.Import", "unit": "W"},
+                    // Non-numeric `value` -> skipped.
+                    {"measurand": "Power.Active.Import", "value": "oops"},
+                    // Non-finite `value` -> skipped.
+                    {"measurand": "Power.Active.Import", "value": "NaN"},
+                    {"measurand": "Power.Active.Import", "value": "Infinity"},
+                    // Missing `measurand` defaults to Energy.Active.Import.Register (OCPP default).
+                    {"value": "4321.5"},
+                    // Extra unknown sampled-value fields are ignored.
+                    {"measurand": "Power.Active.Import", "value": "100", "unit": "W",
+                     "context": "Sample.Periodic", "format": "Raw", "location": "Outlet"}
+                ]
+            }]
+        });
+        let handled = handle_call(&mut s, "MeterValues", &payload, 42);
+        // Only the two well-formed samples survive: default-energy + power.
+        assert_eq!(handled.readings.len(), 1);
+        let f = fields_map(&handled.readings[0]);
+        assert_eq!(f.get("energy_wh"), Some(&&FieldValue::Float(4321.5)));
+        assert_eq!(f.get("power_w"), Some(&&FieldValue::Float(100.0)));
+        // No NaN/Infinity or string value leaked in.
+        for (_, v) in &handled.readings[0].fields {
+            match v {
+                FieldValue::Float(x) => assert!(x.is_finite()),
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn test_meter_values_empty_sampled_value_and_missing_sampled_value() {
+        let mut s = session();
+        // Empty sampledValue[] -> no reading, still `{}` ack.
+        let empty = serde_json::json!({"meterValue": [{"timestamp": "2026-12-22T13:33:14Z", "sampledValue": []}]});
+        let handled = handle_call(&mut s, "MeterValues", &empty, 1);
+        assert_eq!(handled.response, serde_json::json!({}));
+        assert!(handled.readings.is_empty());
+
+        // meterValue entry with no sampledValue -> skipped.
+        let no_samples = serde_json::json!({"meterValue": [{"timestamp": "2026-12-22T13:33:14Z"}]});
+        let handled2 = handle_call(&mut s, "MeterValues", &no_samples, 1);
+        assert!(handled2.readings.is_empty());
+
+        // No meterValue array at all -> `{}` ack, no crash.
+        let missing = serde_json::json!({"connectorId": 1});
+        let handled3 = handle_call(&mut s, "MeterValues", &missing, 1);
+        assert_eq!(handled3.response, serde_json::json!({}));
+        assert!(handled3.readings.is_empty());
+    }
+
+    #[test]
+    fn test_meter_values_voltage_phase_variants_and_current_offered() {
+        let mut s = session();
+        let payload = serde_json::json!({
+            "meterValue": [{
+                "sampledValue": [
+                    // No phase -> voltage_v (aggregate).
+                    {"measurand": "Voltage", "value": "230.0"},
+                    // L1-N alias -> voltage_l1.
+                    {"measurand": "Voltage", "phase": "L1-N", "value": "231.0"},
+                    {"measurand": "Voltage", "phase": "L2-N", "value": "232.0"},
+                    {"measurand": "Voltage", "phase": "L3-N", "value": "233.0"},
+                    // Current.Offered is treated like Current.Import.
+                    {"measurand": "Current.Offered", "value": "32.0"}
+                ]
+            }]
+        });
+        let handled = handle_call(&mut s, "MeterValues", &payload, 42);
+        assert_eq!(handled.readings.len(), 1);
+        let f = fields_map(&handled.readings[0]);
+        assert_eq!(f.get("voltage_v"), Some(&&FieldValue::Float(230.0)));
+        assert_eq!(f.get("voltage_l1"), Some(&&FieldValue::Float(231.0)));
+        assert_eq!(f.get("voltage_l2"), Some(&&FieldValue::Float(232.0)));
+        assert_eq!(f.get("voltage_l3"), Some(&&FieldValue::Float(233.0)));
+        assert_eq!(f.get("current_a"), Some(&&FieldValue::Float(32.0)));
+    }
+
+    #[test]
+    fn test_status_notification_full_enum_charging_only_when_charging() {
+        // OCPP 1.6-J status enum (complete).
+        let all = [
+            "Available",
+            "Preparing",
+            "Charging",
+            "SuspendedEVSE",
+            "SuspendedEV",
+            "Finishing",
+            "Reserved",
+            "Unavailable",
+            "Faulted",
+        ];
+        let mut s = session();
+        for status in all {
+            let payload = serde_json::json!({"connectorId": 0, "status": status});
+            let handled = handle_call(&mut s, "StatusNotification", &payload, 5);
+            assert_eq!(handled.readings.len(), 1, "status={status}");
+            let f = fields_map(&handled.readings[0]);
+            assert_eq!(
+                f.get("state"),
+                Some(&&FieldValue::String(status.to_string())),
+                "status={status}"
+            );
+            assert_eq!(
+                f.get("charging"),
+                Some(&&FieldValue::Boolean(status == "Charging")),
+                "status={status}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_status_notification_unknown_status_does_not_panic() {
+        let mut s = session();
+        // A future/unknown status string is passed through as `state`; charging=false.
+        let handled = handle_call(
+            &mut s,
+            "StatusNotification",
+            &serde_json::json!({"status": "SomeFutureState"}),
+            5,
+        );
+        let f = fields_map(&handled.readings[0]);
+        assert_eq!(
+            f.get("state"),
+            Some(&&FieldValue::String("SomeFutureState".into()))
+        );
+        assert_eq!(f.get("charging"), Some(&&FieldValue::Boolean(false)));
+    }
+
+    #[test]
+    fn test_authorize_accepts_all_and_handles_missing_id_tag() {
+        let mut s = session();
+        let with_tag = handle_call(
+            &mut s,
+            "Authorize",
+            &serde_json::json!({"idTag": "RFID-0001"}),
+            1,
+        );
+        assert_eq!(
+            with_tag.response,
+            serde_json::json!({"idTagInfo": {"status": "Accepted"}})
+        );
+        assert_eq!(with_tag.readings.len(), 1);
+        let f = fields_map(&with_tag.readings[0]);
+        assert_eq!(
+            f.get("id_tag"),
+            Some(&&FieldValue::String("RFID-0001".into()))
+        );
+
+        // Missing idTag -> still Accepted, no telemetry point.
+        let no_tag = handle_call(&mut s, "Authorize", &serde_json::json!({}), 2);
+        assert_eq!(
+            no_tag.response,
+            serde_json::json!({"idTagInfo": {"status": "Accepted"}})
+        );
+        assert!(no_tag.readings.is_empty());
+    }
+
+    #[test]
+    fn test_stop_transaction_without_active_transaction_is_benign() {
+        let mut s = session();
+        // No prior StartTransaction: end_transaction returns (None, None); still ack.
+        let stop = handle_call(
+            &mut s,
+            "StopTransaction",
+            &serde_json::json!({"transactionId": 99, "meterStop": 500}),
+            1,
+        );
+        assert_eq!(
+            stop.response,
+            serde_json::json!({"idTagInfo": {"status": "Accepted"}})
+        );
+        // meter_stop_wh is still recorded, but no energy_session_wh (no start).
+        let f = fields_map(&stop.readings[0]);
+        assert_eq!(f.get("meter_stop_wh"), Some(&&FieldValue::Integer(500)));
+        assert_eq!(f.get("energy_session_wh"), None);
+    }
+
+    #[test]
+    fn test_start_transaction_without_meter_start_allocates_id_without_delta_basis() {
+        let mut s = session();
+        let start = handle_call(
+            &mut s,
+            "StartTransaction",
+            &serde_json::json!({"connectorId": 1, "idTag": "RFID-1"}),
+            1,
+        );
+        assert_eq!(start.response["transactionId"], 1);
+        assert_eq!(start.response["idTagInfo"]["status"], "Accepted");
+        assert_eq!(s.active_transaction_id, Some(1));
+        // No meter_start_wh field emitted when meterStart is absent.
+        let f = fields_map(&start.readings[0]);
+        assert_eq!(f.get("meter_start_wh"), None);
+
+        // A subsequent StopTransaction without meterStop yields no energy delta.
+        let stop = handle_call(
+            &mut s,
+            "StopTransaction",
+            &serde_json::json!({"transactionId": 1}),
+            2,
+        );
+        assert_eq!(s.active_transaction_id, None);
+        assert!(stop.readings.is_empty());
+    }
 }
