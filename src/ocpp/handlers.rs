@@ -555,9 +555,8 @@ mod tests {
         assert_eq!(f.get("power_w"), Some(&&FieldValue::Float(100.0)));
         // No NaN/Infinity or string value leaked in.
         for (_, v) in &handled.readings[0].fields {
-            match v {
-                FieldValue::Float(x) => assert!(x.is_finite()),
-                _ => {}
+            if let FieldValue::Float(x) = v {
+                assert!(x.is_finite());
             }
         }
     }
