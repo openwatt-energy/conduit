@@ -18,8 +18,34 @@ use tokio::time::Duration;
 /// Default bounded timeout for waiting on an OCPP `CALLRESULT`/`CALLERROR`.
 pub const DEFAULT_COMMAND_TIMEOUT_SECS: u64 = 10;
 
+/// Default OCPP 1.6-J `idTag` used by `switch(on: true)` when `args.id_tag` is
+/// omitted and `CONDUIT_OCPP_DEFAULT_ID_TAG` is unset.
+pub const DEFAULT_ID_TAG: &str = "openwatt";
+
 /// Bounded per-session outbound command queue depth.
 pub const SESSION_COMMAND_QUEUE_CAPACITY: usize = 16;
+
+/// Validate an OCPP 1.6-J `CiString20Type` `idTag`: `1..=20` printable ASCII
+/// characters (`0x20..=0x7E`, no control chars or non-ASCII bytes).
+pub fn is_valid_id_tag(tag: &str) -> bool {
+    (1..=20).contains(&tag.len()) && tag.bytes().all(|b| (0x20..=0x7E).contains(&b))
+}
+
+/// OCPP 1.6-J `ResetType` enum (`"Soft"` | `"Hard"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResetType {
+    Soft,
+    Hard,
+}
+
+impl ResetType {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Soft => "Soft",
+            Self::Hard => "Hard",
+        }
+    }
+}
 
 /// Validated capability command parsed from the `{capability, args}` HTTP envelope
 /// (CTO decision OQ-7).
@@ -29,21 +55,32 @@ pub enum CapabilityCommand {
         amps: f64,
         connector_id: Option<u32>,
     },
-    // MR3 (#259) extends this enum directly:
-    // Switch { on: bool, id_tag: Option<String>, connector_id: Option<u32> },
-    // Reset { reset_type: ResetType },
+    Switch {
+        on: bool,
+        id_tag: Option<String>,
+        connector_id: Option<u32>,
+        auto_reset: bool,
+    },
+    Reset {
+        reset_type: ResetType,
+    },
 }
 
 impl CapabilityCommand {
     pub fn capability_name(&self) -> &'static str {
         match self {
             Self::SetAmps { .. } => "set_amps",
+            Self::Switch { .. } => "switch",
+            Self::Reset { .. } => "reset",
         }
     }
 
     pub fn ocpp_action(&self) -> &'static str {
         match self {
             Self::SetAmps { .. } => "SetChargingProfile",
+            Self::Switch { on: true, .. } => "RemoteStartTransaction",
+            Self::Switch { on: false, .. } => "RemoteStopTransaction",
+            Self::Reset { .. } => "Reset",
         }
     }
 }
@@ -54,7 +91,7 @@ impl CapabilityCommand {
 #[error("{0}")]
 pub struct CommandValidationError(pub String);
 
-/// Capability-specific metadata returned alongside an accepted OCPP `CALLRESULT`.
+/// Capability-specific metadata returned alongside an OCPP `CALLRESULT`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum CommandMetadata {
     SetAmps {
@@ -62,10 +99,20 @@ pub enum CommandMetadata {
         applied_amps: f64,
         clamped: bool,
     },
+    SwitchStart,
+    SwitchStop {
+        transaction_id: u32,
+    },
+    SwitchAutoReset {
+        reset_type: ResetType,
+    },
+    Reset {
+        reset_type: ResetType,
+    },
 }
 
 /// Serialized OCPP `CALL` built from a validated [`CapabilityCommand`] after
-/// running session-dependent guards (e.g. Autel firmware floor).
+/// running session-dependent guards (e.g. Autel firmware floor or `Finishing` state).
 #[derive(Debug, Clone)]
 pub struct OutboundCall {
     pub capability: &'static str,
@@ -105,6 +152,9 @@ pub enum CommandDispatchError {
         charge_control: Option<String>,
         power_control: Option<String>,
     },
+    NoActiveTransaction,
+    ResetInProgress,
+    FinishingResetRequired,
     ChargerOffline,
     ChargerDisconnected,
     ChargerBusy,
@@ -255,13 +305,18 @@ pub fn parse_capability_envelope(
         .and_then(|v| v.as_str())
         .ok_or_else(|| CommandValidationError("missing or invalid capability".into()))?;
 
-    let args = obj
-        .get("args")
-        .and_then(|v| v.as_object())
-        .ok_or_else(|| CommandValidationError("missing or invalid args".into()))?;
+    let args_opt = match obj.get("args") {
+        None => None,
+        Some(Value::Object(map)) => Some(map),
+        Some(_) => {
+            return Err(CommandValidationError("missing or invalid args".into()));
+        }
+    };
 
     match capability {
         "set_amps" => {
+            let args =
+                args_opt.ok_or_else(|| CommandValidationError("missing or invalid args".into()))?;
             let amps = args
                 .get("amps")
                 .and_then(|v| v.as_f64())
@@ -291,6 +346,72 @@ pub fn parse_capability_envelope(
 
             Ok(CapabilityCommand::SetAmps { amps, connector_id })
         }
+        "switch" => {
+            let args =
+                args_opt.ok_or_else(|| CommandValidationError("missing or invalid args".into()))?;
+            let on = args
+                .get("on")
+                .and_then(|v| v.as_bool())
+                .ok_or_else(|| CommandValidationError("switch requires boolean args.on".into()))?;
+
+            let id_tag = match args.get("id_tag") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) if is_valid_id_tag(s) => Some(s.clone()),
+                Some(_) => {
+                    return Err(CommandValidationError(
+                        "invalid id_tag: must be 1..=20 printable ASCII chars".into(),
+                    ));
+                }
+            };
+
+            let connector_id = match args.get("connector_id") {
+                None | Some(Value::Null) => None,
+                Some(v) => {
+                    let raw = v.as_u64().ok_or_else(|| {
+                        CommandValidationError("invalid connector_id: must be integer >= 1".into())
+                    })?;
+                    if raw < 1 {
+                        return Err(CommandValidationError(
+                            "invalid connector_id: must be integer >= 1".into(),
+                        ));
+                    }
+                    let cid = u32::try_from(raw).map_err(|_| {
+                        CommandValidationError("invalid connector_id: must be integer >= 1".into())
+                    })?;
+                    Some(cid)
+                }
+            };
+
+            let auto_reset = match args.get("auto_reset") {
+                None => true,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => {
+                    return Err(CommandValidationError(
+                        "invalid auto_reset: must be boolean".into(),
+                    ));
+                }
+            };
+
+            Ok(CapabilityCommand::Switch {
+                on,
+                id_tag,
+                connector_id,
+                auto_reset,
+            })
+        }
+        "reset" => {
+            let reset_type = match args_opt.and_then(|a| a.get("type")) {
+                None => ResetType::Soft,
+                Some(Value::String(s)) if s == "Soft" => ResetType::Soft,
+                Some(Value::String(s)) if s == "Hard" => ResetType::Hard,
+                Some(_) => {
+                    return Err(CommandValidationError(
+                        "invalid reset type: must be Soft or Hard".into(),
+                    ));
+                }
+            };
+            Ok(CapabilityCommand::Reset { reset_type })
+        }
         other => Err(CommandValidationError(format!(
             "unsupported capability: {other}"
         ))),
@@ -298,11 +419,13 @@ pub fn parse_capability_envelope(
 }
 
 /// Translate a validated [`CapabilityCommand`] into an outbound OCPP `CALL`
-/// after checking session-dependent guards (such as the Autel firmware floor).
+/// after checking session-dependent guards (such as the Autel firmware floor,
+/// active transaction presence, `reset_pending`, and Autel `Finishing` state).
 pub fn build_call(
     session: &Session,
     cmd: &CapabilityCommand,
     policy: &FirmwareFloorPolicy,
+    default_id_tag: &str,
 ) -> Result<OutboundCall, CommandDispatchError> {
     match cmd {
         CapabilityCommand::SetAmps { amps, connector_id } => {
@@ -357,6 +480,82 @@ pub fn build_call(
                 },
             })
         }
+        CapabilityCommand::Switch {
+            on: true,
+            id_tag,
+            connector_id,
+            auto_reset,
+        } => {
+            if session.reset_pending {
+                return Err(CommandDispatchError::ResetInProgress);
+            }
+
+            if autel::requires_reset_before_start(session) {
+                if *auto_reset {
+                    return Ok(OutboundCall {
+                        capability: "switch",
+                        action: "Reset",
+                        payload: serde_json::json!({
+                            "type": ResetType::Soft.as_str(),
+                        }),
+                        metadata: CommandMetadata::SwitchAutoReset {
+                            reset_type: ResetType::Soft,
+                        },
+                    });
+                } else {
+                    return Err(CommandDispatchError::FinishingResetRequired);
+                }
+            }
+
+            let resolved_id_tag = id_tag.as_deref().unwrap_or(default_id_tag);
+            if !is_valid_id_tag(resolved_id_tag) {
+                return Err(CommandDispatchError::Validation(
+                    "invalid id_tag: must be 1..=20 printable ASCII chars".into(),
+                ));
+            }
+
+            let cid = connector_id.unwrap_or(1);
+            if cid < 1 {
+                return Err(CommandDispatchError::Validation(
+                    "invalid connector_id: must be integer >= 1".into(),
+                ));
+            }
+
+            Ok(OutboundCall {
+                capability: "switch",
+                action: "RemoteStartTransaction",
+                payload: serde_json::json!({
+                    "connectorId": cid,
+                    "idTag": resolved_id_tag,
+                }),
+                metadata: CommandMetadata::SwitchStart,
+            })
+        }
+        CapabilityCommand::Switch { on: false, .. } => {
+            let Some(tx_id) = session.active_transaction_id else {
+                return Err(CommandDispatchError::NoActiveTransaction);
+            };
+            Ok(OutboundCall {
+                capability: "switch",
+                action: "RemoteStopTransaction",
+                payload: serde_json::json!({
+                    "transactionId": tx_id,
+                }),
+                metadata: CommandMetadata::SwitchStop {
+                    transaction_id: tx_id,
+                },
+            })
+        }
+        CapabilityCommand::Reset { reset_type } => Ok(OutboundCall {
+            capability: "reset",
+            action: "Reset",
+            payload: serde_json::json!({
+                "type": reset_type.as_str(),
+            }),
+            metadata: CommandMetadata::Reset {
+                reset_type: *reset_type,
+            },
+        }),
     }
 }
 
@@ -428,7 +627,13 @@ mod tests {
             amps: 16.0,
             connector_id: None,
         };
-        let err = build_call(&session, &cmd, &FirmwareFloorPolicy::default()).unwrap_err();
+        let err = build_call(
+            &session,
+            &cmd,
+            &FirmwareFloorPolicy::default(),
+            DEFAULT_ID_TAG,
+        )
+        .unwrap_err();
         assert!(matches!(
             err,
             CommandDispatchError::FirmwareUnsupported {
@@ -446,12 +651,241 @@ mod tests {
                 strict: false,
                 ignore_floor: true,
             },
+            DEFAULT_ID_TAG,
         )
         .unwrap();
         assert_eq!(allowed.action, "SetChargingProfile");
         assert_eq!(
             allowed.payload["csChargingProfiles"]["chargingProfileKind"],
             "Absolute"
+        );
+    }
+
+    #[test]
+    fn test_is_valid_id_tag() {
+        assert!(is_valid_id_tag("openwatt"));
+        assert!(is_valid_id_tag("A"));
+        assert!(is_valid_id_tag("RFID-001 23456789012")); // 20 printable ASCII chars
+        assert!(!is_valid_id_tag(""));
+        assert!(!is_valid_id_tag(&"a".repeat(21)));
+        assert!(!is_valid_id_tag("bad\ntag"));
+        assert!(!is_valid_id_tag("bad\ttag"));
+        assert!(!is_valid_id_tag("bad\x7ftag"));
+        assert!(!is_valid_id_tag("café"));
+    }
+
+    #[test]
+    fn test_parse_capability_envelope_switch_and_reset_validation() {
+        // Valid switch(on: true) defaults
+        let sw_on = parse_capability_envelope(&serde_json::json!({
+            "capability": "switch",
+            "args": { "on": true }
+        }))
+        .unwrap();
+        assert_eq!(
+            sw_on,
+            CapabilityCommand::Switch {
+                on: true,
+                id_tag: None,
+                connector_id: None,
+                auto_reset: true,
+            }
+        );
+
+        // Valid switch(on: true) with explicit args
+        let sw_custom = parse_capability_envelope(&serde_json::json!({
+            "capability": "switch",
+            "args": {
+                "on": true,
+                "id_tag": "CUSTOM-TAG",
+                "connector_id": 2,
+                "auto_reset": false
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            sw_custom,
+            CapabilityCommand::Switch {
+                on: true,
+                id_tag: Some("CUSTOM-TAG".into()),
+                connector_id: Some(2),
+                auto_reset: false,
+            }
+        );
+
+        // Valid switch(on: false)
+        let sw_off = parse_capability_envelope(&serde_json::json!({
+            "capability": "switch",
+            "args": { "on": false }
+        }))
+        .unwrap();
+        assert_eq!(
+            sw_off,
+            CapabilityCommand::Switch {
+                on: false,
+                id_tag: None,
+                connector_id: None,
+                auto_reset: true,
+            }
+        );
+
+        // Valid reset: omitted args, empty args, Soft, Hard
+        assert_eq!(
+            parse_capability_envelope(&serde_json::json!({ "capability": "reset" })).unwrap(),
+            CapabilityCommand::Reset {
+                reset_type: ResetType::Soft
+            }
+        );
+        assert_eq!(
+            parse_capability_envelope(&serde_json::json!({ "capability": "reset", "args": {} }))
+                .unwrap(),
+            CapabilityCommand::Reset {
+                reset_type: ResetType::Soft
+            }
+        );
+        assert_eq!(
+            parse_capability_envelope(&serde_json::json!({
+                "capability": "reset",
+                "args": { "type": "Soft" }
+            }))
+            .unwrap(),
+            CapabilityCommand::Reset {
+                reset_type: ResetType::Soft
+            }
+        );
+        assert_eq!(
+            parse_capability_envelope(&serde_json::json!({
+                "capability": "reset",
+                "args": { "type": "Hard" }
+            }))
+            .unwrap(),
+            CapabilityCommand::Reset {
+                reset_type: ResetType::Hard
+            }
+        );
+
+        // Invalid switch / reset envelopes -> Err
+        for bad in [
+            serde_json::json!({"capability": "switch"}),
+            serde_json::json!({"capability": "switch", "args": {}}),
+            serde_json::json!({"capability": "switch", "args": {"on": "true"}}),
+            serde_json::json!({"capability": "switch", "args": {"on": 1}}),
+            serde_json::json!({"capability": "switch", "args": {"on": true, "id_tag": ""}}),
+            serde_json::json!({"capability": "switch", "args": {"on": true, "id_tag": "123456789012345678901"}}),
+            serde_json::json!({"capability": "switch", "args": {"on": true, "id_tag": "bad\ntag"}}),
+            serde_json::json!({"capability": "switch", "args": {"on": true, "id_tag": "café"}}),
+            serde_json::json!({"capability": "switch", "args": {"on": true, "id_tag": 42}}),
+            serde_json::json!({"capability": "switch", "args": {"on": true, "connector_id": 0}}),
+            serde_json::json!({"capability": "switch", "args": {"on": true, "connector_id": -1}}),
+            serde_json::json!({"capability": "switch", "args": {"on": true, "connector_id": 1.5}}),
+            serde_json::json!({"capability": "switch", "args": {"on": true, "connector_id": "1"}}),
+            serde_json::json!({"capability": "switch", "args": {"on": true, "auto_reset": "yes"}}),
+            serde_json::json!({"capability": "switch", "args": {"on": true, "auto_reset": null}}),
+            serde_json::json!({"capability": "reset", "args": "Soft"}),
+            serde_json::json!({"capability": "reset", "args": null}),
+            serde_json::json!({"capability": "reset", "args": {"type": "soft"}}),
+            serde_json::json!({"capability": "reset", "args": {"type": "hard"}}),
+            serde_json::json!({"capability": "reset", "args": {"type": "Reboot"}}),
+            serde_json::json!({"capability": "reset", "args": {"type": 1}}),
+            serde_json::json!({"capability": "reset", "args": {"type": null}}),
+        ] {
+            assert!(
+                parse_capability_envelope(&bad).is_err(),
+                "expected error for {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_build_call_switch_reset_and_autel_finishing_guards() {
+        use crate::ocpp::session::ConnectorStatus;
+
+        let policy = FirmwareFloorPolicy::default();
+        let mut session = Session::new("dev_AUTEL01".to_string());
+        session.connector_state = Some(ConnectorStatus::Preparing);
+
+        // 1. switch(on: true) -> RemoteStartTransaction with default idTag and connectorId 1
+        let start_cmd = CapabilityCommand::Switch {
+            on: true,
+            id_tag: None,
+            connector_id: None,
+            auto_reset: true,
+        };
+        let call = build_call(&session, &start_cmd, &policy, DEFAULT_ID_TAG).unwrap();
+        assert_eq!(call.capability, "switch");
+        assert_eq!(call.action, "RemoteStartTransaction");
+        assert_eq!(
+            call.payload,
+            serde_json::json!({"connectorId": 1, "idTag": "openwatt"})
+        );
+        assert_eq!(call.metadata, CommandMetadata::SwitchStart);
+
+        // 2. switch(on: false) without active tx -> NoActiveTransaction
+        let stop_cmd = CapabilityCommand::Switch {
+            on: false,
+            id_tag: None,
+            connector_id: None,
+            auto_reset: true,
+        };
+        assert_eq!(
+            build_call(&session, &stop_cmd, &policy, DEFAULT_ID_TAG).unwrap_err(),
+            CommandDispatchError::NoActiveTransaction
+        );
+
+        // With active tx -> RemoteStopTransaction
+        session.active_transaction_id = Some(42);
+        let stop_call = build_call(&session, &stop_cmd, &policy, DEFAULT_ID_TAG).unwrap();
+        assert_eq!(stop_call.action, "RemoteStopTransaction");
+        assert_eq!(stop_call.payload, serde_json::json!({"transactionId": 42}));
+        assert_eq!(
+            stop_call.metadata,
+            CommandMetadata::SwitchStop { transaction_id: 42 }
+        );
+
+        // 3. Autel Finishing state: auto_reset=true -> Reset(Soft), auto_reset=false -> FinishingResetRequired
+        session.connector_state = Some(ConnectorStatus::Finishing);
+        let auto_call = build_call(&session, &start_cmd, &policy, DEFAULT_ID_TAG).unwrap();
+        assert_eq!(auto_call.capability, "switch");
+        assert_eq!(auto_call.action, "Reset");
+        assert_eq!(auto_call.payload, serde_json::json!({"type": "Soft"}));
+        assert_eq!(
+            auto_call.metadata,
+            CommandMetadata::SwitchAutoReset {
+                reset_type: ResetType::Soft
+            }
+        );
+
+        let no_auto_cmd = CapabilityCommand::Switch {
+            on: true,
+            id_tag: None,
+            connector_id: None,
+            auto_reset: false,
+        };
+        assert_eq!(
+            build_call(&session, &no_auto_cmd, &policy, DEFAULT_ID_TAG).unwrap_err(),
+            CommandDispatchError::FinishingResetRequired
+        );
+
+        // 4. reset_pending=true blocks switch(on: true) with ResetInProgress
+        session.reset_pending = true;
+        assert_eq!(
+            build_call(&session, &start_cmd, &policy, DEFAULT_ID_TAG).unwrap_err(),
+            CommandDispatchError::ResetInProgress
+        );
+
+        // 5. Explicit reset still builds Reset(Hard)
+        let hard_reset = CapabilityCommand::Reset {
+            reset_type: ResetType::Hard,
+        };
+        let reset_call = build_call(&session, &hard_reset, &policy, DEFAULT_ID_TAG).unwrap();
+        assert_eq!(reset_call.capability, "reset");
+        assert_eq!(reset_call.action, "Reset");
+        assert_eq!(reset_call.payload, serde_json::json!({"type": "Hard"}));
+        assert_eq!(
+            reset_call.metadata,
+            CommandMetadata::Reset {
+                reset_type: ResetType::Hard
+            }
         );
     }
 

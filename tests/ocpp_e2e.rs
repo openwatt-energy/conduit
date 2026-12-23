@@ -1082,6 +1082,7 @@ async fn test_mr2_firmware_floor_409_placeholder_strict_and_boot_probe() {
                     strict,
                     ignore_floor: false,
                 },
+                ..Default::default()
             },
         )
         .await;
@@ -1150,6 +1151,7 @@ async fn test_mr2_firmware_floor_409_placeholder_strict_and_boot_probe() {
                 idle_timeout_secs: 30,
                 firmware_probe: true,
                 firmware_floor_policy: conduitd::ocpp::autel::FirmwareFloorPolicy::default(),
+                ..Default::default()
             },
         )
         .await;
@@ -1730,6 +1732,7 @@ async fn test_mr2_power_control_floor_409_strict_exact_and_ignore_floor_override
                     strict: true,
                     ignore_floor: false,
                 },
+                ..Default::default()
             },
         )
         .await;
@@ -1787,6 +1790,7 @@ async fn test_mr2_power_control_floor_409_strict_exact_and_ignore_floor_override
                     strict: false,
                     ignore_floor: true,
                 },
+                ..Default::default()
             },
         )
         .await;
@@ -1916,4 +1920,860 @@ async fn test_mr2_basic_auth_malformed_hash_nonhex_and_registry_json_sync() {
             handshake_with_auth(&mut s, "/ocpp1.6/UNKNOWN_CP", Some("ocpp1.6"), Some(&hdr)).await;
         assert_eq!(code, 404);
     }
+}
+
+// ---------------------------------------------------------------------------
+// MR3 (#259): switch (start/stop), reset, Autel Finishing -> Reset, recovery
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn test_mr3_switch_start_default_custom_rejected_validation_and_rbac() {
+    let auth = std::sync::Arc::new(conduitd::auth::CompositeAuth::new("test-salt".into()));
+    let registry = IdentityRegistry::from_static(vec!["SN123".to_string()]);
+    let harness = spawn_harness(
+        auth,
+        registry,
+        Duration::from_secs(3),
+        listener::OcppListenerOptions::default(),
+    )
+    .await;
+
+    let mut stream = connect(harness.ocpp_addr).await;
+    assert_eq!(
+        handshake(&mut stream, "/ocpp1.6/SN123", Some("ocpp1.6"))
+            .await
+            .0,
+        101
+    );
+    wait_until_connected(&harness.sessions, "dev_SN123").await;
+
+    // Charger reports Preparing on connector 1.
+    send_text(
+        &mut stream,
+        &serde_json::json!([2, "st-1", "StatusNotification", {
+            "connectorId": 1,
+            "status": "Preparing",
+            "errorCode": "NoError"
+        }])
+        .to_string(),
+    )
+    .await;
+    let (ack_id, _) = call_result(&mut stream).await;
+    assert_eq!(ack_id, "st-1");
+
+    let http = reqwest::Client::new();
+    let url = format!("{}/command/dev_SN123", harness.api_base);
+
+    // 1. Read-only bearer token -> 403 Forbidden with zero frames emitted (E14).
+    let read_resp = http
+        .post(&url)
+        .bearer_auth(TEST_READ_TOKEN)
+        .json(&serde_json::json!({
+            "payload": { "capability": "switch", "args": { "on": true } }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(read_resp.status(), 403);
+    assert_no_frame(&mut stream, Duration::from_millis(100)).await;
+
+    // 2. Default switch(on: true) -> RemoteStartTransaction(connectorId: 1, idTag: "openwatt") -> Accepted -> 200 OK.
+    let req_fut = http
+        .post(&url)
+        .bearer_auth(TEST_ADMIN_TOKEN)
+        .json(&serde_json::json!({
+            "payload": { "capability": "switch", "args": { "on": true } }
+        }))
+        .send();
+
+    let (resp, ()) = tokio::join!(req_fut, async {
+        let (msg_id, action, payload) = recv_call(&mut stream).await;
+        assert_eq!(action, "RemoteStartTransaction");
+        assert_eq!(payload["connectorId"], 1);
+        assert_eq!(payload["idTag"], "openwatt");
+        assert!(payload.get("chargingProfile").is_none());
+        send_text(
+            &mut stream,
+            &serde_json::json!([3, msg_id, {"status": "Accepted"}]).to_string(),
+        )
+        .await;
+    });
+
+    let resp = resp.unwrap();
+    assert_eq!(resp.status(), 200);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body["status"], "Accepted");
+    assert_eq!(body["device_id"], "dev_SN123");
+    assert_eq!(body["resolved_device_id"], "dev_SN123");
+    assert_eq!(body["capability"], "switch");
+    assert_eq!(body["action"], "RemoteStartTransaction");
+
+    // 3. RemoteStartTransaction.conf {Accepted} must NOT prematurely allocate active_transaction_id.
+    let stop_before_start_tx = http
+        .post(&url)
+        .bearer_auth(TEST_ADMIN_TOKEN)
+        .json(&serde_json::json!({
+            "payload": { "capability": "switch", "args": { "on": false } }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stop_before_start_tx.status(), 409);
+    let stop_body: serde_json::Value = stop_before_start_tx.json().await.unwrap();
+    assert_eq!(stop_body["code"], "no_active_transaction");
+    assert_no_frame(&mut stream, Duration::from_millis(100)).await;
+
+    // 4. Custom id_tag & connector_id + Rejected pass-through -> 200 OK with status: "Rejected".
+    let req_fut = http
+        .post(&url)
+        .bearer_auth(TEST_ADMIN_TOKEN)
+        .json(&serde_json::json!({
+            "payload": {
+                "capability": "switch",
+                "args": { "on": true, "id_tag": "RFID-CUSTOM-01", "connector_id": 2 }
+            }
+        }))
+        .send();
+
+    let (resp, ()) = tokio::join!(req_fut, async {
+        let (msg_id, action, payload) = recv_call(&mut stream).await;
+        assert_eq!(action, "RemoteStartTransaction");
+        assert_eq!(payload["connectorId"], 2);
+        assert_eq!(payload["idTag"], "RFID-CUSTOM-01");
+        send_text(
+            &mut stream,
+            &serde_json::json!([3, msg_id, {"status": "Rejected"}]).to_string(),
+        )
+        .await;
+    });
+
+    let resp = resp.unwrap();
+    assert_eq!(resp.status(), 200);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body["status"], "Rejected");
+    assert_eq!(body["capability"], "switch");
+    assert_eq!(body["action"], "RemoteStartTransaction");
+
+    // 5. Invalid switch args -> 400 Bad Request with zero frames emitted.
+    for bad_payload in [
+        serde_json::json!({"capability": "switch", "args": {}}),
+        serde_json::json!({"capability": "switch", "args": {"on": "yes"}}),
+        serde_json::json!({"capability": "switch", "args": {"on": true, "id_tag": ""}}),
+        serde_json::json!({"capability": "switch", "args": {"on": true, "id_tag": "123456789012345678901"}}),
+        serde_json::json!({"capability": "switch", "args": {"on": true, "id_tag": "bad\ntag"}}),
+        serde_json::json!({"capability": "switch", "args": {"on": true, "connector_id": 0}}),
+        serde_json::json!({"capability": "switch", "args": {"on": true, "auto_reset": "true"}}),
+    ] {
+        let r = http
+            .post(&url)
+            .bearer_auth(TEST_ADMIN_TOKEN)
+            .json(&serde_json::json!({ "payload": bad_payload }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 400, "bad_payload={bad_payload}");
+    }
+    assert_no_frame(&mut stream, Duration::from_millis(120)).await;
+}
+
+#[tokio::test]
+async fn test_mr3_switch_stop_active_tx_no_tx_409_and_energy_delta() {
+    let auth = std::sync::Arc::new(conduitd::auth::CompositeAuth::new("test-salt".into()));
+    let registry = IdentityRegistry::from_static(vec!["STOP_01".to_string()]);
+    let mut harness = spawn_harness(
+        auth,
+        registry,
+        Duration::from_secs(3),
+        listener::OcppListenerOptions {
+            default_id_tag: "OW-CUSTOM".to_string(),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    let mut stream = connect(harness.ocpp_addr).await;
+    assert_eq!(
+        handshake(&mut stream, "/ocpp1.6/STOP_01", Some("ocpp1.6"))
+            .await
+            .0,
+        101
+    );
+    wait_until_connected(&harness.sessions, "dev_STOP_01").await;
+
+    let http = reqwest::Client::new();
+    let url = format!("{}/command/dev_STOP_01", harness.api_base);
+
+    // 1. No active transaction -> 409 Conflict (no_active_transaction), zero frames emitted.
+    let no_tx = http
+        .post(&url)
+        .bearer_auth(TEST_ADMIN_TOKEN)
+        .json(&serde_json::json!({
+            "payload": { "capability": "switch", "args": { "on": false } }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_tx.status(), 409);
+    let no_tx_body: serde_json::Value = no_tx.json().await.unwrap();
+    assert_eq!(no_tx_body["error"], "no active transaction");
+    assert_eq!(no_tx_body["code"], "no_active_transaction");
+    assert_eq!(no_tx_body["device_id"], "dev_STOP_01");
+    assert_no_frame(&mut stream, Duration::from_millis(100)).await;
+
+    // Verify custom default_id_tag from OcppListenerOptions is used on start.
+    let start_req = http
+        .post(&url)
+        .bearer_auth(TEST_ADMIN_TOKEN)
+        .json(&serde_json::json!({
+            "payload": { "capability": "switch", "args": { "on": true } }
+        }))
+        .send();
+    let (start_resp, ()) = tokio::join!(start_req, async {
+        let (msg_id, action, payload) = recv_call(&mut stream).await;
+        assert_eq!(action, "RemoteStartTransaction");
+        assert_eq!(payload["idTag"], "OW-CUSTOM");
+        send_text(
+            &mut stream,
+            &serde_json::json!([3, msg_id, {"status": "Accepted"}]).to_string(),
+        )
+        .await;
+    });
+    assert_eq!(start_resp.unwrap().status(), 200);
+
+    // 2. Charger sends StartTransaction(meterStart: 1000) -> allocates transactionId: 1.
+    send_text(
+        &mut stream,
+        &serde_json::json!([2, "start-1", "StartTransaction", {
+            "connectorId": 1,
+            "idTag": "OW-CUSTOM",
+            "meterStart": 1000
+        }])
+        .to_string(),
+    )
+    .await;
+    let (ack_id, start_ack) = call_result(&mut stream).await;
+    assert_eq!(ack_id, "start-1");
+    assert_eq!(start_ack["transactionId"], 1);
+
+    // 3. switch(on: false) -> RemoteStopTransaction(transactionId: 1) -> Accepted -> 200 OK.
+    let stop_req = http
+        .post(&url)
+        .bearer_auth(TEST_ADMIN_TOKEN)
+        .json(&serde_json::json!({
+            "payload": { "capability": "switch", "args": { "on": false } }
+        }))
+        .send();
+    let (stop_resp, ()) = tokio::join!(stop_req, async {
+        let (msg_id, action, payload) = recv_call(&mut stream).await;
+        assert_eq!(action, "RemoteStopTransaction");
+        assert_eq!(payload["transactionId"], 1);
+        send_text(
+            &mut stream,
+            &serde_json::json!([3, msg_id, {"status": "Accepted"}]).to_string(),
+        )
+        .await;
+    });
+    let stop_resp = stop_resp.unwrap();
+    assert_eq!(stop_resp.status(), 200);
+    let stop_json: serde_json::Value = stop_resp.json().await.unwrap();
+    assert_eq!(stop_json["status"], "Accepted");
+    assert_eq!(stop_json["device_id"], "dev_STOP_01");
+    assert_eq!(stop_json["resolved_device_id"], "dev_STOP_01");
+    assert_eq!(stop_json["capability"], "switch");
+    assert_eq!(stop_json["action"], "RemoteStopTransaction");
+    assert_eq!(stop_json["transaction_id"], 1);
+
+    // 4. RemoteStopTransaction.conf {Accepted} does NOT clear active_transaction_id prematurely;
+    //    a retry before StopTransaction still targets tx 1 (and Rejected returns 200 OK).
+    let stop_req2 = http
+        .post(&url)
+        .bearer_auth(TEST_ADMIN_TOKEN)
+        .json(&serde_json::json!({
+            "payload": { "capability": "switch", "args": { "on": false } }
+        }))
+        .send();
+    let (stop_resp2, ()) = tokio::join!(stop_req2, async {
+        let (msg_id, action, payload) = recv_call(&mut stream).await;
+        assert_eq!(action, "RemoteStopTransaction");
+        assert_eq!(payload["transactionId"], 1);
+        send_text(
+            &mut stream,
+            &serde_json::json!([3, msg_id, {"status": "Rejected"}]).to_string(),
+        )
+        .await;
+    });
+    let stop_resp2 = stop_resp2.unwrap();
+    assert_eq!(stop_resp2.status(), 200);
+    let stop_json2: serde_json::Value = stop_resp2.json().await.unwrap();
+    assert_eq!(stop_json2["status"], "Rejected");
+    assert_eq!(stop_json2["transaction_id"], 1);
+
+    // 5. Charger sends StopTransaction(transactionId: 1, meterStop: 1750) -> clears active tx
+    //    and emits energy_session_wh = 750.
+    send_text(
+        &mut stream,
+        &serde_json::json!([2, "stop-1", "StopTransaction", {
+            "transactionId": 1,
+            "meterStop": 1750
+        }])
+        .to_string(),
+    )
+    .await;
+    let (stop_ack_id, stop_ack) = call_result(&mut stream).await;
+    assert_eq!(stop_ack_id, "stop-1");
+    assert_eq!(stop_ack["idTagInfo"]["status"], "Accepted");
+
+    let mut points = Vec::new();
+    while let Ok(Some(p)) = timeout(Duration::from_millis(150), harness.influx_rx.recv()).await {
+        points.push(p);
+    }
+    assert!(
+        points.iter().any(|p| p
+            .fields
+            .contains(&("energy_session_wh".to_string(), FieldValue::Integer(750)))),
+        "expected energy_session_wh=750 in {points:?}"
+    );
+
+    // 6. After StopTransaction, switch(on: false) returns 409 no_active_transaction.
+    let after_stop = http
+        .post(&url)
+        .bearer_auth(TEST_ADMIN_TOKEN)
+        .json(&serde_json::json!({
+            "payload": { "capability": "switch", "args": { "on": false } }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(after_stop.status(), 409);
+    assert_no_frame(&mut stream, Duration::from_millis(100)).await;
+}
+
+#[tokio::test]
+async fn test_mr3_reset_soft_hard_rejected_invalid_and_callerror() {
+    let auth = std::sync::Arc::new(conduitd::auth::CompositeAuth::new("test-salt".into()));
+    let registry = IdentityRegistry::from_static(vec!["RST_01".to_string()]);
+    let harness = spawn_harness(
+        auth,
+        registry,
+        Duration::from_secs(3),
+        listener::OcppListenerOptions::default(),
+    )
+    .await;
+
+    let mut stream = connect(harness.ocpp_addr).await;
+    assert_eq!(
+        handshake(&mut stream, "/ocpp1.6/RST_01", Some("ocpp1.6"))
+            .await
+            .0,
+        101
+    );
+    wait_until_connected(&harness.sessions, "dev_RST_01").await;
+
+    let http = reqwest::Client::new();
+    let url = format!("{}/command/dev_RST_01", harness.api_base);
+
+    // 1. Omitted args -> Reset(Soft), Rejected -> 200 OK, does NOT set reset_pending.
+    let req_fut = http
+        .post(&url)
+        .bearer_auth(TEST_ADMIN_TOKEN)
+        .json(&serde_json::json!({ "payload": { "capability": "reset" } }))
+        .send();
+    let (resp, ()) = tokio::join!(req_fut, async {
+        let (msg_id, action, payload) = recv_call(&mut stream).await;
+        assert_eq!(action, "Reset");
+        assert_eq!(payload["type"], "Soft");
+        send_text(
+            &mut stream,
+            &serde_json::json!([3, msg_id, {"status": "Rejected"}]).to_string(),
+        )
+        .await;
+    });
+    let resp = resp.unwrap();
+    assert_eq!(resp.status(), 200);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body["status"], "Rejected");
+    assert_eq!(body["capability"], "reset");
+    assert_eq!(body["action"], "Reset");
+    assert_eq!(body["reset_type"], "Soft");
+
+    // Because Reset was Rejected, reset_pending stayed false so switch(on: true) works.
+    let sw_fut = http
+        .post(&url)
+        .bearer_auth(TEST_ADMIN_TOKEN)
+        .json(&serde_json::json!({
+            "payload": { "capability": "switch", "args": { "on": true } }
+        }))
+        .send();
+    let (sw_resp, ()) = tokio::join!(sw_fut, async {
+        let (msg_id, action, _) = recv_call(&mut stream).await;
+        assert_eq!(action, "RemoteStartTransaction");
+        send_text(
+            &mut stream,
+            &serde_json::json!([3, msg_id, {"status": "Accepted"}]).to_string(),
+        )
+        .await;
+    });
+    assert_eq!(sw_resp.unwrap().status(), 200);
+
+    // 2. Empty args `{}` -> Reset(Soft), Accepted -> 200 OK and sets reset_pending = true.
+    let req_fut = http
+        .post(&url)
+        .bearer_auth(TEST_ADMIN_TOKEN)
+        .json(&serde_json::json!({ "payload": { "capability": "reset", "args": {} } }))
+        .send();
+    let (resp, ()) = tokio::join!(req_fut, async {
+        let (msg_id, action, payload) = recv_call(&mut stream).await;
+        assert_eq!(action, "Reset");
+        assert_eq!(payload["type"], "Soft");
+        send_text(
+            &mut stream,
+            &serde_json::json!([3, msg_id, {"status": "Accepted"}]).to_string(),
+        )
+        .await;
+    });
+    let resp = resp.unwrap();
+    assert_eq!(resp.status(), 200);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body["status"], "Accepted");
+    assert_eq!(body["reset_type"], "Soft");
+
+    // Subsequent switch(on: true) while reset_pending == true -> 409 reset_in_progress.
+    let blocked = http
+        .post(&url)
+        .bearer_auth(TEST_ADMIN_TOKEN)
+        .json(&serde_json::json!({
+            "payload": { "capability": "switch", "args": { "on": true } }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(blocked.status(), 409);
+    let blocked_json: serde_json::Value = blocked.json().await.unwrap();
+    assert_eq!(blocked_json["code"], "reset_in_progress");
+    assert_no_frame(&mut stream, Duration::from_millis(100)).await;
+
+    // 3. Explicit Hard reset -> Reset(Hard) -> 200 OK.
+    let req_fut = http
+        .post(&url)
+        .bearer_auth(TEST_ADMIN_TOKEN)
+        .json(&serde_json::json!({
+            "payload": { "capability": "reset", "args": { "type": "Hard" } }
+        }))
+        .send();
+    let (resp, ()) = tokio::join!(req_fut, async {
+        let (msg_id, action, payload) = recv_call(&mut stream).await;
+        assert_eq!(action, "Reset");
+        assert_eq!(payload["type"], "Hard");
+        send_text(
+            &mut stream,
+            &serde_json::json!([3, msg_id, {"status": "Accepted"}]).to_string(),
+        )
+        .await;
+    });
+    let resp = resp.unwrap();
+    assert_eq!(resp.status(), 200);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body["status"], "Accepted");
+    assert_eq!(body["reset_type"], "Hard");
+
+    // 4. Invalid reset types -> 400 Bad Request, zero frames emitted.
+    for bad in [
+        serde_json::json!({"capability": "reset", "args": {"type": "soft"}}),
+        serde_json::json!({"capability": "reset", "args": {"type": "Reboot"}}),
+        serde_json::json!({"capability": "reset", "args": {"type": 123}}),
+        serde_json::json!({"capability": "reset", "args": "Soft"}),
+    ] {
+        let r = http
+            .post(&url)
+            .bearer_auth(TEST_ADMIN_TOKEN)
+            .json(&serde_json::json!({ "payload": bad }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 400, "bad={bad}");
+    }
+    assert_no_frame(&mut stream, Duration::from_millis(100)).await;
+
+    // 5. CALLERROR on Reset -> 502 Bad Gateway.
+    let req_fut = http
+        .post(&url)
+        .bearer_auth(TEST_ADMIN_TOKEN)
+        .json(&serde_json::json!({
+            "payload": { "capability": "reset", "args": { "type": "Soft" } }
+        }))
+        .send();
+    let (resp, ()) = tokio::join!(req_fut, async {
+        let (msg_id, action, _) = recv_call(&mut stream).await;
+        assert_eq!(action, "Reset");
+        send_text(
+            &mut stream,
+            &serde_json::json!([4, msg_id, "InternalError", "reset failed", {}]).to_string(),
+        )
+        .await;
+    });
+    let resp = resp.unwrap();
+    assert_eq!(resp.status(), 502);
+    let err_json: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(err_json["ocpp_error_code"], "InternalError");
+}
+
+#[tokio::test]
+async fn test_mr3_autel_finishing_full_recovery_cycle_and_opt_out_and_rejected() {
+    let auth = std::sync::Arc::new(conduitd::auth::CompositeAuth::new("test-salt".into()));
+    let registry = IdentityRegistry::from_static(vec![
+        "AUTEL_FIN".to_string(),
+        "AUTEL_NOAUTO".to_string(),
+        "AUTEL_REJ".to_string(),
+    ]);
+    let harness = spawn_harness(
+        auth,
+        registry,
+        Duration::from_secs(3),
+        listener::OcppListenerOptions::default(),
+    )
+    .await;
+
+    let http = reqwest::Client::new();
+
+    // --- Cycle A: StopTransaction -> Finishing -> switch(on: true) -> 202 Resetting
+    //     -> duplicate switch(on: true) -> 409 reset_in_progress -> disconnect/reconnect
+    //     -> BootNotification + Preparing -> switch(on: true) -> 200 RemoteStartTransaction ---
+    {
+        let mut s1 = connect(harness.ocpp_addr).await;
+        assert_eq!(
+            handshake(&mut s1, "/ocpp1.6/AUTEL_FIN", Some("ocpp1.6"))
+                .await
+                .0,
+            101
+        );
+        wait_until_connected(&harness.sessions, "dev_AUTEL_FIN").await;
+
+        // Start + Stop transaction -> connector 1 enters Finishing.
+        send_text(
+            &mut s1,
+            &serde_json::json!([2, "st1", "StartTransaction", {"connectorId": 1, "idTag": "openwatt", "meterStart": 100}]).to_string(),
+        )
+        .await;
+        let _ = call_result(&mut s1).await;
+
+        send_text(
+            &mut s1,
+            &serde_json::json!([2, "sp1", "StopTransaction", {"transactionId": 1, "meterStop": 200}]).to_string(),
+        )
+        .await;
+        let _ = call_result(&mut s1).await;
+
+        send_text(
+            &mut s1,
+            &serde_json::json!([2, "sn1", "StatusNotification", {"connectorId": 1, "status": "Finishing"}]).to_string(),
+        )
+        .await;
+        let _ = call_result(&mut s1).await;
+
+        // E5: Routine connectorId: 0 Available MUST NOT clobber connector 1's Finishing state!
+        send_text(
+            &mut s1,
+            &serde_json::json!([2, "sn0", "StatusNotification", {"connectorId": 0, "status": "Available"}]).to_string(),
+        )
+        .await;
+        let _ = call_result(&mut s1).await;
+
+        let url = format!("{}/command/dev_AUTEL_FIN", harness.api_base);
+
+        // (a) switch(on: true) (default auto_reset: true) -> emits Reset(Soft) -> 202 Accepted.
+        let req_fut = http
+            .post(&url)
+            .bearer_auth(TEST_ADMIN_TOKEN)
+            .json(&serde_json::json!({
+                "payload": { "capability": "switch", "args": { "on": true } }
+            }))
+            .send();
+        let (resp, ()) = tokio::join!(req_fut, async {
+            let (msg_id, action, payload) = recv_call(&mut s1).await;
+            assert_eq!(action, "Reset");
+            assert_eq!(payload["type"], "Soft");
+            send_text(
+                &mut s1,
+                &serde_json::json!([3, msg_id, {"status": "Accepted"}]).to_string(),
+            )
+            .await;
+        });
+        let resp = resp.unwrap();
+        assert_eq!(resp.status(), 202);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["status"], "Resetting");
+        assert_eq!(body["ocpp_status"], "Accepted");
+        assert_eq!(body["device_id"], "dev_AUTEL_FIN");
+        assert_eq!(body["resolved_device_id"], "dev_AUTEL_FIN");
+        assert_eq!(body["capability"], "switch");
+        assert_eq!(body["action"], "Reset");
+        assert_eq!(body["reset_type"], "Soft");
+        assert_eq!(body["reason"], "connector_finishing_autel_reset");
+        assert_eq!(body["retry_after_secs"], 30);
+
+        // (b) Duplicate switch(on: true) before charger disconnects -> 409 reset_in_progress, zero frames.
+        let dup = http
+            .post(&url)
+            .bearer_auth(TEST_ADMIN_TOKEN)
+            .json(&serde_json::json!({
+                "payload": { "capability": "switch", "args": { "on": true } }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(dup.status(), 409);
+        let dup_body: serde_json::Value = dup.json().await.unwrap();
+        assert_eq!(dup_body["code"], "reset_in_progress");
+        assert_eq!(dup_body["device_id"], "dev_AUTEL_FIN");
+        assert_no_frame(&mut s1, Duration::from_millis(120)).await;
+
+        // (c) Charger drops socket, reconnects cleanly, sends BootNotification + Preparing.
+        drop(s1);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let mut s2 = connect(harness.ocpp_addr).await;
+        assert_eq!(
+            handshake(&mut s2, "/ocpp1.6/AUTEL_FIN", Some("ocpp1.6"))
+                .await
+                .0,
+            101
+        );
+        wait_until_connected(&harness.sessions, "dev_AUTEL_FIN").await;
+
+        send_text(
+            &mut s2,
+            &serde_json::json!([2, "boot2", "BootNotification", {"chargePointVendor": "Autel"}])
+                .to_string(),
+        )
+        .await;
+        let _ = call_result(&mut s2).await;
+
+        send_text(
+            &mut s2,
+            &serde_json::json!([2, "prep2", "StatusNotification", {"connectorId": 1, "status": "Preparing"}]).to_string(),
+        )
+        .await;
+        let _ = call_result(&mut s2).await;
+
+        // Retry switch(on: true) -> fresh session has reset_pending=false & Preparing -> RemoteStartTransaction -> 200 OK.
+        let retry_fut = http
+            .post(&url)
+            .bearer_auth(TEST_ADMIN_TOKEN)
+            .json(&serde_json::json!({
+                "payload": { "capability": "switch", "args": { "on": true } }
+            }))
+            .send();
+        let (retry_resp, ()) = tokio::join!(retry_fut, async {
+            let (msg_id, action, payload) = recv_call(&mut s2).await;
+            assert_eq!(action, "RemoteStartTransaction");
+            assert_eq!(payload["connectorId"], 1);
+            assert_eq!(payload["idTag"], "openwatt");
+            send_text(
+                &mut s2,
+                &serde_json::json!([3, msg_id, {"status": "Accepted"}]).to_string(),
+            )
+            .await;
+        });
+        let retry_resp = retry_resp.unwrap();
+        assert_eq!(retry_resp.status(), 200);
+        let retry_body: serde_json::Value = retry_resp.json().await.unwrap();
+        assert_eq!(retry_body["status"], "Accepted");
+        assert_eq!(retry_body["action"], "RemoteStartTransaction");
+    }
+
+    // --- Cycle B: Separate session with auto_reset: false in Finishing -> 409 with suggested_action, zero frames ---
+    {
+        let mut s = connect(harness.ocpp_addr).await;
+        assert_eq!(
+            handshake(&mut s, "/ocpp1.6/AUTEL_NOAUTO", Some("ocpp1.6"))
+                .await
+                .0,
+            101
+        );
+        wait_until_connected(&harness.sessions, "dev_AUTEL_NOAUTO").await;
+
+        send_text(
+            &mut s,
+            &serde_json::json!([2, "sn-fin", "StatusNotification", {"connectorId": 1, "status": "Finishing"}]).to_string(),
+        )
+        .await;
+        let _ = call_result(&mut s).await;
+
+        let resp = http
+            .post(format!("{}/command/dev_AUTEL_NOAUTO", harness.api_base))
+            .bearer_auth(TEST_ADMIN_TOKEN)
+            .json(&serde_json::json!({
+                "payload": {
+                    "capability": "switch",
+                    "args": { "on": true, "auto_reset": false }
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 409);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["code"], "connector_finishing_reset_required");
+        assert_eq!(body["connector_state"], "Finishing");
+        assert_eq!(
+            body["suggested_action"],
+            serde_json::json!({"capability": "reset", "args": {"type": "Soft"}})
+        );
+        assert_eq!(body["device_id"], "dev_AUTEL_NOAUTO");
+        assert_no_frame(&mut s, Duration::from_millis(120)).await;
+    }
+
+    // --- Cycle C: Auto-reset in Finishing rejected by charger -> 409 finishing_reset_rejected, reset_pending stays false ---
+    {
+        let mut s = connect(harness.ocpp_addr).await;
+        assert_eq!(
+            handshake(&mut s, "/ocpp1.6/AUTEL_REJ", Some("ocpp1.6"))
+                .await
+                .0,
+            101
+        );
+        wait_until_connected(&harness.sessions, "dev_AUTEL_REJ").await;
+
+        send_text(
+            &mut s,
+            &serde_json::json!([2, "sn-fin-rej", "StatusNotification", {"connectorId": 1, "status": "Finishing"}]).to_string(),
+        )
+        .await;
+        let _ = call_result(&mut s).await;
+
+        let url = format!("{}/command/dev_AUTEL_REJ", harness.api_base);
+        let req_fut = http
+            .post(&url)
+            .bearer_auth(TEST_ADMIN_TOKEN)
+            .json(&serde_json::json!({
+                "payload": { "capability": "switch", "args": { "on": true } }
+            }))
+            .send();
+        let (resp, ()) = tokio::join!(req_fut, async {
+            let (msg_id, action, payload) = recv_call(&mut s).await;
+            assert_eq!(action, "Reset");
+            assert_eq!(payload["type"], "Soft");
+            send_text(
+                &mut s,
+                &serde_json::json!([3, msg_id, {"status": "Rejected"}]).to_string(),
+            )
+            .await;
+        });
+        let resp = resp.unwrap();
+        assert_eq!(resp.status(), 409);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["code"], "finishing_reset_rejected");
+        assert_eq!(body["ocpp_status"], "Rejected");
+        assert_eq!(body["device_id"], "dev_AUTEL_REJ");
+
+        // Because Reset was rejected, reset_pending stayed false so a subsequent retry still emits Reset(Soft).
+        let retry_fut = http
+            .post(&url)
+            .bearer_auth(TEST_ADMIN_TOKEN)
+            .json(&serde_json::json!({
+                "payload": { "capability": "switch", "args": { "on": true } }
+            }))
+            .send();
+        let (retry_resp, ()) = tokio::join!(retry_fut, async {
+            let (msg_id, action, _) = recv_call(&mut s).await;
+            assert_eq!(action, "Reset");
+            send_text(
+                &mut s,
+                &serde_json::json!([3, msg_id, {"status": "Accepted"}]).to_string(),
+            )
+            .await;
+        });
+        assert_eq!(retry_resp.unwrap().status(), 202);
+    }
+}
+
+#[tokio::test]
+async fn test_mr3_overlapping_reconnect_and_meter_values_tx_recovery() {
+    let auth = std::sync::Arc::new(conduitd::auth::CompositeAuth::new("test-salt".into()));
+    let registry = IdentityRegistry::from_static(vec!["RECOV_01".to_string()]);
+    let harness = spawn_harness(
+        auth,
+        registry,
+        Duration::from_secs(3),
+        listener::OcppListenerOptions::default(),
+    )
+    .await;
+
+    // Conn 1 connects, then Conn 2 reconnects overlapping while Conn 1 closes.
+    let mut conn1 = connect(harness.ocpp_addr).await;
+    assert_eq!(
+        handshake(&mut conn1, "/ocpp1.6/RECOV_01", Some("ocpp1.6"))
+            .await
+            .0,
+        101
+    );
+    wait_until_connected(&harness.sessions, "dev_RECOV_01").await;
+
+    let mut conn2 = connect(harness.ocpp_addr).await;
+    assert_eq!(
+        handshake(&mut conn2, "/ocpp1.6/RECOV_01", Some("ocpp1.6"))
+            .await
+            .0,
+        101
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    drop(conn1);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Conn 2 sends MeterValues carrying transactionId: 7 (mid-charge reconnect recovery).
+    send_text(
+        &mut conn2,
+        &serde_json::json!([2, "mv-rec", "MeterValues", {
+            "connectorId": 1,
+            "transactionId": 7,
+            "meterValue": [{
+                "sampledValue": [
+                    {"measurand": "Power.Active.Import", "unit": "W", "value": "7400"}
+                ]
+            }]
+        }])
+        .to_string(),
+    )
+    .await;
+    let (mv_id, _) = call_result(&mut conn2).await;
+    assert_eq!(mv_id, "mv-rec");
+
+    // A stale StopTransaction(transactionId: 99) MUST NOT clear recovered tx 7.
+    send_text(
+        &mut conn2,
+        &serde_json::json!([2, "stale-stop", "StopTransaction", {
+            "transactionId": 99,
+            "meterStop": 500
+        }])
+        .to_string(),
+    )
+    .await;
+    let (stale_id, _) = call_result(&mut conn2).await;
+    assert_eq!(stale_id, "stale-stop");
+
+    // switch(on: false) targets conn2 with RemoteStopTransaction(transactionId: 7).
+    let http = reqwest::Client::new();
+    let req_fut = http
+        .post(format!("{}/command/dev_RECOV_01", harness.api_base))
+        .bearer_auth(TEST_ADMIN_TOKEN)
+        .json(&serde_json::json!({
+            "payload": { "capability": "switch", "args": { "on": false } }
+        }))
+        .send();
+
+    let (resp, ()) = tokio::join!(req_fut, async {
+        let (msg_id, action, payload) = recv_call(&mut conn2).await;
+        assert_eq!(action, "RemoteStopTransaction");
+        assert_eq!(payload["transactionId"], 7);
+        send_text(
+            &mut conn2,
+            &serde_json::json!([3, msg_id, {"status": "Accepted"}]).to_string(),
+        )
+        .await;
+    });
+    let resp = resp.unwrap();
+    assert_eq!(resp.status(), 200);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body["status"], "Accepted");
+    assert_eq!(body["transaction_id"], 7);
 }

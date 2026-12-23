@@ -830,7 +830,7 @@ async fn command_send(
     State(state): State<AppState>,
     Path(device_id): Path<String>,
     body: Result<axum::Json<CommandRequest>, JsonRejection>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     if let Err(msg) = validate_device_id(&device_id) {
         return Err(err_response(StatusCode::BAD_REQUEST, msg));
     }
@@ -953,20 +953,23 @@ async fn command_send(
         "command enqueued"
     );
 
-    Ok(Json(serde_json::json!({
-        "status": "delivered",
-        "device_id": device_id,
-        "resolved_device_id": resolved_device_id,
-        "topic": topic,
-        "qos": qos,
-    })))
+    Ok((
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "status": "delivered",
+            "device_id": device_id,
+            "resolved_device_id": resolved_device_id,
+            "topic": topic,
+            "qos": qos,
+        })),
+    ))
 }
 
 async fn dispatch_ocpp_command(
     state: &AppState,
     device_id: &str,
     payload: &serde_json::Value,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     use crate::ocpp::commands::{
         parse_capability_envelope, CommandDispatchError, CommandMetadata, OcppReply,
     };
@@ -992,6 +995,35 @@ async fn dispatch_ocpp_command(
                     "firmware_version": firmware_version,
                     "charge_control": charge_control,
                     "power_control": power_control,
+                })),
+            ),
+            CommandDispatchError::NoActiveTransaction => (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({
+                    "error": "no active transaction",
+                    "code": "no_active_transaction",
+                    "device_id": device_id,
+                })),
+            ),
+            CommandDispatchError::ResetInProgress => (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({
+                    "error": "reset already in progress",
+                    "code": "reset_in_progress",
+                    "device_id": device_id,
+                })),
+            ),
+            CommandDispatchError::FinishingResetRequired => (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({
+                    "error": "connector is in Finishing state; Soft Reset required before starting a new session",
+                    "code": "connector_finishing_reset_required",
+                    "connector_state": "Finishing",
+                    "suggested_action": {
+                        "capability": "reset",
+                        "args": { "type": "Soft" }
+                    },
+                    "device_id": device_id,
                 })),
             ),
             CommandDispatchError::ChargerOffline => (
@@ -1032,43 +1064,149 @@ async fn dispatch_ocpp_command(
                 .get("status")
                 .and_then(|v| v.as_str())
                 .unwrap_or("Unknown");
-            if status == "Accepted" {
-                let CommandMetadata::SetAmps {
+            match result.metadata {
+                CommandMetadata::SetAmps {
                     requested_amps,
                     applied_amps,
                     clamped,
-                } = result.metadata;
-                tracing::info!(
-                    device_id = %device_id,
-                    resolved_device_id = %result.ow_id,
-                    capability = result.capability,
-                    action = result.action,
-                    requested_amps,
-                    applied_amps,
-                    clamped,
-                    "OCPP command accepted"
-                );
-                Ok(Json(serde_json::json!({
-                    "status": "Accepted",
-                    "device_id": device_id,
-                    "resolved_device_id": result.ow_id,
-                    "capability": result.capability,
-                    "action": result.action,
-                    "requested_amps": requested_amps,
-                    "applied_amps": applied_amps,
-                    "clamped": clamped,
-                })))
-            } else {
-                Err((
-                    StatusCode::BAD_GATEWAY,
-                    Json(serde_json::json!({
-                        "error": "charger rejected command",
-                        "status": status,
-                        "device_id": device_id,
-                        "capability": result.capability,
-                        "action": result.action,
-                    })),
-                ))
+                } => {
+                    if status == "Accepted" {
+                        tracing::info!(
+                            device_id = %device_id,
+                            resolved_device_id = %result.ow_id,
+                            capability = result.capability,
+                            action = result.action,
+                            requested_amps,
+                            applied_amps,
+                            clamped,
+                            "OCPP command accepted"
+                        );
+                        Ok((
+                            StatusCode::OK,
+                            Json(serde_json::json!({
+                                "status": "Accepted",
+                                "device_id": device_id,
+                                "resolved_device_id": result.ow_id,
+                                "capability": result.capability,
+                                "action": result.action,
+                                "requested_amps": requested_amps,
+                                "applied_amps": applied_amps,
+                                "clamped": clamped,
+                            })),
+                        ))
+                    } else {
+                        Err((
+                            StatusCode::BAD_GATEWAY,
+                            Json(serde_json::json!({
+                                "error": "charger rejected command",
+                                "status": status,
+                                "device_id": device_id,
+                                "capability": result.capability,
+                                "action": result.action,
+                            })),
+                        ))
+                    }
+                }
+                CommandMetadata::SwitchStart => {
+                    tracing::info!(
+                        device_id = %device_id,
+                        resolved_device_id = %result.ow_id,
+                        capability = result.capability,
+                        action = result.action,
+                        ocpp_status = status,
+                        "OCPP switch start completed"
+                    );
+                    Ok((
+                        StatusCode::OK,
+                        Json(serde_json::json!({
+                            "status": status,
+                            "device_id": device_id,
+                            "resolved_device_id": result.ow_id,
+                            "capability": result.capability,
+                            "action": result.action,
+                        })),
+                    ))
+                }
+                CommandMetadata::SwitchStop { transaction_id } => {
+                    tracing::info!(
+                        device_id = %device_id,
+                        resolved_device_id = %result.ow_id,
+                        capability = result.capability,
+                        action = result.action,
+                        transaction_id,
+                        ocpp_status = status,
+                        "OCPP switch stop completed"
+                    );
+                    Ok((
+                        StatusCode::OK,
+                        Json(serde_json::json!({
+                            "status": status,
+                            "device_id": device_id,
+                            "resolved_device_id": result.ow_id,
+                            "capability": result.capability,
+                            "action": result.action,
+                            "transaction_id": transaction_id,
+                        })),
+                    ))
+                }
+                CommandMetadata::Reset { reset_type } => {
+                    tracing::info!(
+                        device_id = %device_id,
+                        resolved_device_id = %result.ow_id,
+                        capability = result.capability,
+                        action = result.action,
+                        reset_type = reset_type.as_str(),
+                        ocpp_status = status,
+                        "OCPP reset completed"
+                    );
+                    Ok((
+                        StatusCode::OK,
+                        Json(serde_json::json!({
+                            "status": status,
+                            "device_id": device_id,
+                            "resolved_device_id": result.ow_id,
+                            "capability": result.capability,
+                            "action": result.action,
+                            "reset_type": reset_type.as_str(),
+                        })),
+                    ))
+                }
+                CommandMetadata::SwitchAutoReset { reset_type } => {
+                    if status == "Accepted" {
+                        tracing::info!(
+                            device_id = %device_id,
+                            resolved_device_id = %result.ow_id,
+                            capability = result.capability,
+                            action = result.action,
+                            reset_type = reset_type.as_str(),
+                            "OCPP Autel Finishing auto-reset accepted"
+                        );
+                        Ok((
+                            StatusCode::ACCEPTED,
+                            Json(serde_json::json!({
+                                "status": "Resetting",
+                                "ocpp_status": "Accepted",
+                                "device_id": device_id,
+                                "resolved_device_id": result.ow_id,
+                                "capability": result.capability,
+                                "action": result.action,
+                                "reset_type": reset_type.as_str(),
+                                "reason": "connector_finishing_autel_reset",
+                                "retry_after_secs": crate::ocpp::autel::AUTEL_FINISHING_RESET_RETRY_AFTER_SECS,
+                            })),
+                        ))
+                    } else {
+                        Err((
+                            StatusCode::CONFLICT,
+                            Json(serde_json::json!({
+                                "error": "connector in Finishing state and Soft Reset was rejected",
+                                "code": "finishing_reset_rejected",
+                                "ocpp_status": status,
+                                "device_id": device_id,
+                            })),
+                        ))
+                    }
+                }
             }
         }
         OcppReply::CallError {

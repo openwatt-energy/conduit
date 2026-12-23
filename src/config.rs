@@ -63,6 +63,7 @@ pub struct OcppConfig {
     pub identities: Vec<crate::ocpp::StaticOcppIdentity>,
     pub idle_timeout_secs: u64,
     pub command_timeout_secs: u64,
+    pub default_id_tag: String,
     pub firmware_probe: bool,
     pub strict_firmware_floor: bool,
     pub ignore_firmware_floor: bool,
@@ -151,6 +152,10 @@ impl Config {
                     crate::ocpp::commands::DEFAULT_COMMAND_TIMEOUT_SECS,
                 )
                 .max(1),
+                default_id_tag: parse_ocpp_default_id_tag(&env_str(
+                    "CONDUIT_OCPP_DEFAULT_ID_TAG",
+                    crate::ocpp::commands::DEFAULT_ID_TAG,
+                ))?,
                 firmware_probe: env_bool("CONDUIT_OCPP_FIRMWARE_PROBE", false),
                 strict_firmware_floor: env_bool("CONDUIT_OCPP_STRICT_FIRMWARE_FLOOR", false),
                 ignore_firmware_floor: env_bool("CONDUIT_OCPP_IGNORE_FIRMWARE_FLOOR", false),
@@ -176,6 +181,17 @@ pub(crate) fn parse_ocpp_identities(
         out.push(entry);
     }
     Ok(out)
+}
+
+pub(crate) fn parse_ocpp_default_id_tag(raw: &str) -> Result<String, String> {
+    if crate::ocpp::commands::is_valid_id_tag(raw) {
+        Ok(raw.to_string())
+    } else {
+        Err(
+            "CONDUIT_OCPP_DEFAULT_ID_TAG: invalid id_tag: must be 1..=20 printable ASCII chars"
+                .into(),
+        )
+    }
 }
 
 pub(crate) fn normalize_token(raw: &str) -> String {
@@ -337,8 +353,30 @@ mod tests {
         assert!(!cfg.ocpp.enabled);
         assert_eq!(cfg.ocpp.addr.to_string(), "127.0.0.1:8087");
         assert_eq!(cfg.ocpp.command_timeout_secs, 10);
+        assert_eq!(cfg.ocpp.default_id_tag, "openwatt");
         assert!(!cfg.ocpp.firmware_probe);
         assert!(!cfg.ocpp.strict_firmware_floor);
         assert!(!cfg.ocpp.ignore_firmware_floor);
+    }
+
+    #[test]
+    fn test_parse_ocpp_default_id_tag_validation() {
+        assert_eq!(parse_ocpp_default_id_tag("openwatt").unwrap(), "openwatt");
+        assert_eq!(
+            parse_ocpp_default_id_tag("OW-RFID-012345678901").unwrap(),
+            "OW-RFID-012345678901"
+        );
+        for bad in [
+            "",
+            "123456789012345678901",
+            "bad\ntag",
+            "bad\x00tag",
+            "café",
+        ] {
+            assert!(
+                parse_ocpp_default_id_tag(bad).is_err(),
+                "expected invalid id_tag: {bad:?}"
+            );
+        }
     }
 }

@@ -13,7 +13,9 @@
 //! MR1 implemented the read-only telemetry slice. MR2 adds the downlink command
 //! dispatcher (`set_amps` -> Absolute `ChargePointMaxProfile`), Autel firmware
 //! floor gate, and OCPP 1.6-J Security Profile 2 Basic-Auth 40-hex key
-//! verification (`ocpp_auth_key_v1`).
+//! verification (`ocpp_auth_key_v1`). MR3 adds `switch` (`RemoteStartTransaction`
+//! / `RemoteStopTransaction`), `reset` (`Reset`), Autel `Finishing -> Reset`
+//! recovery, and connector/transaction session state tracking.
 
 pub mod autel;
 pub mod commands;

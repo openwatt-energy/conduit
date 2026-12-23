@@ -10,8 +10,8 @@
 
 use crate::ocpp::autel::{self, FirmwareFloorPolicy};
 use crate::ocpp::commands::{
-    self, CommandDispatchError, DispatchedCommandResult, OcppOutboundRequest, OcppReply,
-    OcppSessionRegistry, SESSION_COMMAND_QUEUE_CAPACITY,
+    self, CommandDispatchError, CommandMetadata, DispatchedCommandResult, OcppOutboundRequest,
+    OcppReply, OcppSessionRegistry, DEFAULT_ID_TAG, SESSION_COMMAND_QUEUE_CAPACITY,
 };
 use crate::ocpp::session::{PendingCall, Session};
 use crate::ocpp::{
@@ -39,6 +39,7 @@ pub struct OcppListenerOptions {
     pub idle_timeout_secs: u64,
     pub firmware_probe: bool,
     pub firmware_floor_policy: FirmwareFloorPolicy,
+    pub default_id_tag: String,
 }
 
 impl Default for OcppListenerOptions {
@@ -47,6 +48,7 @@ impl Default for OcppListenerOptions {
             idle_timeout_secs: 300,
             firmware_probe: false,
             firmware_floor_policy: FirmwareFloorPolicy::default(),
+            default_id_tag: DEFAULT_ID_TAG.to_string(),
         }
     }
 }
@@ -436,6 +438,13 @@ async fn handle_inbound_text(
                     metadata,
                     reply_tx,
                 }) => {
+                    if matches!(
+                        metadata,
+                        CommandMetadata::Reset { .. } | CommandMetadata::SwitchAutoReset { .. }
+                    ) && payload.get("status").and_then(|v| v.as_str()) == Some("Accepted")
+                    {
+                        session.reset_pending = true;
+                    }
                     let _ = reply_tx.send(Ok(DispatchedCommandResult {
                         ow_id: session.ow_id.clone(),
                         capability,
@@ -513,14 +522,18 @@ async fn handle_outbound_request(
     req: OcppOutboundRequest,
     state: &OcppAppState,
 ) -> bool {
-    let outbound =
-        match commands::build_call(session, &req.command, &state.options.firmware_floor_policy) {
-            Ok(call) => call,
-            Err(dispatch_err) => {
-                let _ = req.reply_tx.send(Err(dispatch_err));
-                return true;
-            }
-        };
+    let outbound = match commands::build_call(
+        session,
+        &req.command,
+        &state.options.firmware_floor_policy,
+        &state.options.default_id_tag,
+    ) {
+        Ok(call) => call,
+        Err(dispatch_err) => {
+            let _ = req.reply_tx.send(Err(dispatch_err));
+            return true;
+        }
+    };
 
     let msg_id = session.next_message_id();
     let frame = framing::call(&msg_id, outbound.action, &outbound.payload);
