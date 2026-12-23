@@ -2929,3 +2929,193 @@ async fn test_mr3_overlapping_reconnect_and_meter_values_tx_recovery() {
     assert_eq!(body["status"], "Accepted");
     assert_eq!(body["transaction_id"], 7);
 }
+
+#[tokio::test]
+async fn test_mr3_edge_cases_timeout_504_callerror_502_qos_and_post_recovery_stop() {
+    let auth = std::sync::Arc::new(conduitd::auth::CompositeAuth::new("test-salt".into()));
+    let registry = IdentityRegistry::from_static(vec!["EDGE_01".to_string()]);
+    let mut harness = spawn_harness(
+        auth,
+        registry,
+        Duration::from_millis(250),
+        listener::OcppListenerOptions::default(),
+    )
+    .await;
+
+    let mut stream = connect(harness.ocpp_addr).await;
+    assert_eq!(
+        handshake(&mut stream, "/ocpp1.6/EDGE_01", Some("ocpp1.6"))
+            .await
+            .0,
+        101
+    );
+    wait_until_connected(&harness.sessions, "dev_EDGE_01").await;
+
+    let http = reqwest::Client::new();
+    let url = format!("{}/command/dev_EDGE_01", harness.api_base);
+
+    // 1. qos > 1 rejected with 400 Bad Request even on OCPP targets, zero frames emitted.
+    let bad_qos = http
+        .post(&url)
+        .bearer_auth(TEST_ADMIN_TOKEN)
+        .json(&serde_json::json!({
+            "qos": 2,
+            "payload": { "capability": "switch", "args": { "on": true } }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_qos.status(), 400);
+    assert_no_frame(&mut stream, Duration::from_millis(80)).await;
+
+    // 2. switch(on: true) CALLERROR -> 502 Bad Gateway with OCPP error code & description.
+    let err_fut = http
+        .post(&url)
+        .bearer_auth(TEST_ADMIN_TOKEN)
+        .json(&serde_json::json!({
+            "payload": { "capability": "switch", "args": { "on": true } }
+        }))
+        .send();
+    let (err_resp, ()) = tokio::join!(err_fut, async {
+        let (msg_id, action, _) = recv_call(&mut stream).await;
+        assert_eq!(action, "RemoteStartTransaction");
+        send_text(
+            &mut stream,
+            &serde_json::json!([4, msg_id, "GenericError", "connector locked", {}]).to_string(),
+        )
+        .await;
+    });
+    let err_resp = err_resp.unwrap();
+    assert_eq!(err_resp.status(), 502);
+    let err_body: serde_json::Value = err_resp.json().await.unwrap();
+    assert_eq!(err_body["ocpp_error_code"], "GenericError");
+    assert_eq!(err_body["ocpp_error_description"], "connector locked");
+
+    // 3. reset timeout -> 504 Gateway Timeout, and reset_pending stays false.
+    let rst_timeout_fut = http
+        .post(&url)
+        .bearer_auth(TEST_ADMIN_TOKEN)
+        .json(&serde_json::json!({
+            "payload": { "capability": "reset", "args": { "type": "Soft" } }
+        }))
+        .send();
+    let (rst_timeout_resp, ()) = tokio::join!(rst_timeout_fut, async {
+        let (_msg_id, action, payload) = recv_call(&mut stream).await;
+        assert_eq!(action, "Reset");
+        assert_eq!(payload["type"], "Soft");
+        // Intentionally do not reply to trigger timeout.
+    });
+    assert_eq!(rst_timeout_resp.unwrap().status(), 504);
+
+    // 4. Autel Finishing auto-reset timeout -> 504, reset_pending stays false so retry succeeds with 202.
+    send_text(
+        &mut stream,
+        &serde_json::json!([2, "sn-fin-edge", "StatusNotification", {
+            "connectorId": 1,
+            "status": "Finishing"
+        }])
+        .to_string(),
+    )
+    .await;
+    let _ = call_result(&mut stream).await;
+
+    let fin_timeout_fut = http
+        .post(&url)
+        .bearer_auth(TEST_ADMIN_TOKEN)
+        .json(&serde_json::json!({
+            "payload": { "capability": "switch", "args": { "on": true } }
+        }))
+        .send();
+    let (fin_timeout_resp, ()) = tokio::join!(fin_timeout_fut, async {
+        let (_msg_id, action, payload) = recv_call(&mut stream).await;
+        assert_eq!(action, "Reset");
+        assert_eq!(payload["type"], "Soft");
+    });
+    assert_eq!(fin_timeout_resp.unwrap().status(), 504);
+
+    // Retry while still Finishing: reset_pending was NOT latched on timeout -> emits Reset(Soft) -> 202.
+    let fin_retry_fut = http
+        .post(&url)
+        .bearer_auth(TEST_ADMIN_TOKEN)
+        .json(&serde_json::json!({
+            "payload": { "capability": "switch", "args": { "on": true } }
+        }))
+        .send();
+    let (fin_retry_resp, ()) = tokio::join!(fin_retry_fut, async {
+        let (msg_id, action, payload) = recv_call(&mut stream).await;
+        assert_eq!(action, "Reset");
+        assert_eq!(payload["type"], "Soft");
+        send_text(
+            &mut stream,
+            &serde_json::json!([3, msg_id, {"status": "Accepted"}]).to_string(),
+        )
+        .await;
+    });
+    assert_eq!(fin_retry_resp.unwrap().status(), 202);
+
+    // 5. MeterValues tx recovery (tx 7) -> StopTransaction(7) emits meter_stop_wh without
+    //    fabricating energy_session_wh, and next StartTransaction allocates transactionId: 8.
+    send_text(
+        &mut stream,
+        &serde_json::json!([2, "mv-7", "MeterValues", {
+            "connectorId": 1,
+            "transactionId": 7,
+            "meterValue": [{
+                "sampledValue": [{"measurand": "Power.Active.Import", "unit": "W", "value": "3680"}]
+            }]
+        }])
+        .to_string(),
+    )
+    .await;
+    let _ = call_result(&mut stream).await;
+
+    // Drain any prior telemetry points before StopTransaction.
+    while timeout(Duration::from_millis(40), harness.influx_rx.recv())
+        .await
+        .is_ok()
+    {}
+
+    send_text(
+        &mut stream,
+        &serde_json::json!([2, "stop-7", "StopTransaction", {
+            "transactionId": 7,
+            "meterStop": 25000
+        }])
+        .to_string(),
+    )
+    .await;
+    let (stop_id, stop_ack) = call_result(&mut stream).await;
+    assert_eq!(stop_id, "stop-7");
+    assert_eq!(stop_ack["idTagInfo"]["status"], "Accepted");
+
+    let mut stop_points = Vec::new();
+    while let Ok(Some(p)) = timeout(Duration::from_millis(100), harness.influx_rx.recv()).await {
+        stop_points.push(p);
+    }
+    assert!(
+        stop_points.iter().any(|p| p
+            .fields
+            .contains(&("meter_stop_wh".to_string(), FieldValue::Integer(25000)))),
+        "expected meter_stop_wh=25000 in {stop_points:?}"
+    );
+    assert!(
+        !stop_points
+            .iter()
+            .any(|p| p.fields.iter().any(|(k, _)| k == "energy_session_wh")),
+        "must not fabricate energy_session_wh after MeterValues tx recovery: {stop_points:?}"
+    );
+
+    send_text(
+        &mut stream,
+        &serde_json::json!([2, "start-after-7", "StartTransaction", {
+            "connectorId": 1,
+            "idTag": "openwatt",
+            "meterStart": 25000
+        }])
+        .to_string(),
+    )
+    .await;
+    let (start_id, start_ack) = call_result(&mut stream).await;
+    assert_eq!(start_id, "start-after-7");
+    assert_eq!(start_ack["transactionId"], 8);
+}
