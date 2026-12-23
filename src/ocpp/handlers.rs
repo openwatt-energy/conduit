@@ -64,6 +64,7 @@ fn boot_notification(session: &mut Session, payload: &Value, timestamp_ns: i64) 
         fields.push(("charge_point_serial".to_string(), FieldValue::String(v)));
     }
     if let Some(v) = bounded_string(payload, "firmwareVersion") {
+        session.module_versions = crate::ocpp::autel::parse_firmware_modules(Some(&v));
         session.firmware_version = Some(v.clone());
         fields.push(("firmware_version".to_string(), FieldValue::String(v)));
     }

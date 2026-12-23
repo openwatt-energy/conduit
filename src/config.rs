@@ -59,9 +59,13 @@ pub struct RegistryConfig {
 pub struct OcppConfig {
     pub enabled: bool,
     pub addr: SocketAddr,
-    /// Static charge point identity allowlist (comma-separated in env).
-    pub identities: Vec<String>,
+    /// Static charge point identity allowlist (`<identity>` or `<identity>:<40-hex-key>`).
+    pub identities: Vec<crate::ocpp::StaticOcppIdentity>,
     pub idle_timeout_secs: u64,
+    pub command_timeout_secs: u64,
+    pub firmware_probe: bool,
+    pub strict_firmware_floor: bool,
+    pub ignore_firmware_floor: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -140,13 +144,16 @@ impl Config {
                 addr: env_str("CONDUIT_OCPP_ADDR", "127.0.0.1:8087")
                     .parse()
                     .map_err(|e| format!("CONDUIT_OCPP_ADDR: {e}"))?,
-                identities: env_str("CONDUIT_OCPP_IDENTITIES", "")
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .collect(),
+                identities: parse_ocpp_identities(&env_str("CONDUIT_OCPP_IDENTITIES", ""))?,
                 idle_timeout_secs: env_u64("CONDUIT_OCPP_IDLE_TIMEOUT_SECS", 300),
+                command_timeout_secs: env_u64(
+                    "CONDUIT_OCPP_COMMAND_TIMEOUT_SECS",
+                    crate::ocpp::commands::DEFAULT_COMMAND_TIMEOUT_SECS,
+                )
+                .max(1),
+                firmware_probe: env_bool("CONDUIT_OCPP_FIRMWARE_PROBE", false),
+                strict_firmware_floor: env_bool("CONDUIT_OCPP_STRICT_FIRMWARE_FLOOR", false),
+                ignore_firmware_floor: env_bool("CONDUIT_OCPP_IGNORE_FIRMWARE_FLOOR", false),
             },
             limits: LimitsConfig {
                 max_connections: env_usize("CONDUIT_MAX_CONNECTIONS", 50_000),
@@ -157,6 +164,18 @@ impl Config {
             },
         })
     }
+}
+
+pub(crate) fn parse_ocpp_identities(
+    raw: &str,
+) -> Result<Vec<crate::ocpp::StaticOcppIdentity>, String> {
+    let mut out = Vec::new();
+    for item in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let entry = crate::ocpp::StaticOcppIdentity::parse_env_entry(item)
+            .map_err(|e| format!("CONDUIT_OCPP_IDENTITIES: {e}"))?;
+        out.push(entry);
+    }
+    Ok(out)
 }
 
 pub(crate) fn normalize_token(raw: &str) -> String {
@@ -293,5 +312,33 @@ mod tests {
             Some(v) => std::env::set_var("CONDUIT_INFLUX_CA_CERT", v),
             None => std::env::remove_var("CONDUIT_INFLUX_CA_CERT"),
         }
+    }
+
+    #[test]
+    fn test_parse_ocpp_identities_and_defaults() {
+        let key40 = "0123456789abcdef0123456789abcdef01234567";
+        let parsed = parse_ocpp_identities(&format!("SN1, SN2:{key40} ,")).unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].identity, "SN1");
+        assert!(parsed[0].auth_key.is_none());
+        assert_eq!(parsed[1].identity, "SN2");
+        assert_eq!(
+            parsed[1].auth_key.as_ref().map(|k| k.as_slice()),
+            Some(key40.as_bytes())
+        );
+
+        // Invalid key length fails closed.
+        assert!(parse_ocpp_identities("SN2:short").is_err());
+        // Invalid identity fails closed.
+        assert!(parse_ocpp_identities("bad/id").is_err());
+
+        // Verify loopback-only default and disabled-by-default.
+        let cfg = Config::from_env().expect("Config::from_env");
+        assert!(!cfg.ocpp.enabled);
+        assert_eq!(cfg.ocpp.addr.to_string(), "127.0.0.1:8087");
+        assert_eq!(cfg.ocpp.command_timeout_secs, 10);
+        assert!(!cfg.ocpp.firmware_probe);
+        assert!(!cfg.ocpp.strict_firmware_floor);
+        assert!(!cfg.ocpp.ignore_firmware_floor);
     }
 }

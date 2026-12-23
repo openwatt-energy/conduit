@@ -79,6 +79,7 @@ async fn start_lan_harness(admin_token: &str, read_token: &str) -> LanHarness {
         influx_failed: Arc::new(AtomicUsize::new(0)),
         auth: auth.clone(),
         command_subs,
+        ocpp_sessions: conduitd::ocpp::commands::OcppSessionRegistry::empty(),
         registry_config: RegistryConfig {
             url: String::new(),
             api_key: String::new(),
@@ -258,6 +259,7 @@ async fn ac1_ac2_ac3_ac5_e2e_lan_telemetry_to_mock_influx_and_data_sub_id() {
         influx_failed: influx_writer.failed_counter(),
         auth: auth.clone(),
         command_subs,
+        ocpp_sessions: conduitd::ocpp::commands::OcppSessionRegistry::empty(),
         registry_config: RegistryConfig {
             url: String::new(),
             api_key: String::new(),

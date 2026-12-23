@@ -103,21 +103,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
+    let ocpp_identities = Arc::new(conduitd::ocpp::IdentityRegistry::with_static_entries(
+        Some(auth.clone()),
+        config.ocpp.identities.clone(),
+    ));
+    let ocpp_sessions = conduitd::ocpp::commands::OcppSessionRegistry::new(
+        std::time::Duration::from_secs(config.ocpp.command_timeout_secs),
+        Some(ocpp_identities.clone()),
+    );
+
     // Spawn OCPP 1.6-J Central System listener if enabled
     if config.ocpp.enabled {
-        let auth = auth.clone();
+        let registry = (*ocpp_identities).clone();
+        let sessions = ocpp_sessions.clone();
         let influx_tx = influx.sender();
-        let identities = config.ocpp.identities.clone();
         let addr = config.ocpp.addr;
-        let idle_timeout_secs = config.ocpp.idle_timeout_secs;
+        let options = conduitd::ocpp::listener::OcppListenerOptions {
+            idle_timeout_secs: config.ocpp.idle_timeout_secs,
+            firmware_probe: config.ocpp.firmware_probe,
+            firmware_floor_policy: conduitd::ocpp::autel::FirmwareFloorPolicy {
+                strict: config.ocpp.strict_firmware_floor,
+                ignore_floor: config.ocpp.ignore_firmware_floor,
+            },
+        };
 
         tokio::spawn(async move {
-            let registry = conduitd::ocpp::IdentityRegistry::new(Some(auth), identities);
             if let Err(e) = conduitd::ocpp::listener::run_ocpp_listener(
-                addr,
-                registry,
-                influx_tx,
-                idle_timeout_secs,
+                addr, registry, sessions, influx_tx, options,
             )
             .await
             {
@@ -153,6 +165,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         influx_failed: influx.failed_counter(),
         auth,
         command_subs: command_subscribers,
+        ocpp_sessions,
         registry_config: config.registry,
         admin_token: config.api.admin_token,
         read_token: config.api.read_token,

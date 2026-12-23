@@ -3,7 +3,11 @@
   "category": "ev_charger",
   "transport": "ocpp_central_system",
   "capabilities": ["switch", "power_meter", "energy_meter", "set_amps"],
-  "supported_models": ["MaxiCharger AC Wallbox (7.4 kW)"],
+  "supported_models": [
+    "MaxiCharger AC Wallbox (7.4 kW)",
+    "MaxiCharger AC Wallbox (11 kW)",
+    "MaxiCharger AC Wallbox (22 kW)"
+  ],
   "status": "beta",
   "setup_schema": {
     "type": "object",

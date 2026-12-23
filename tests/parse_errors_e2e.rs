@@ -143,6 +143,7 @@ async fn e2e_p1m5_sanitization_and_recent_parse_errors_in_status() {
         influx_failed: Arc::new(AtomicUsize::new(0)),
         auth: auth.clone(),
         command_subs,
+        ocpp_sessions: conduitd::ocpp::commands::OcppSessionRegistry::empty(),
         registry_config: RegistryConfig {
             url: String::new(),
             api_key: String::new(),

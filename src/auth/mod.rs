@@ -38,7 +38,7 @@ fn decode_hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
-fn decode_sha256_hex(hex: &str) -> Option<[u8; 32]> {
+pub(crate) fn decode_sha256_hex(hex: &str) -> Option<[u8; 32]> {
     let bytes = hex.as_bytes();
     if bytes.len() != 64 {
         return None;
@@ -222,6 +222,13 @@ impl AuthProvider for PasswordAuth {
         let entry = registry.iter().find(|e| e.dongle == *username);
 
         match entry {
+            Some(entry)
+                if entry.auth == crate::ocpp::OCPP_AUTH_KEY_V1
+                    || entry.adapter.as_deref() == Some(crate::ocpp::ADAPTER_ID) =>
+            {
+                // OCPP charge point credentials must never authenticate on the MQTT lane.
+                return Err(AuthError::InvalidCredentials);
+            }
             Some(entry) if entry.auth == "openwatt_salt_v1" => {
                 match self.verify_password(username, password) {
                     SaltMatch::Primary => return Ok(username.clone()),
@@ -370,6 +377,12 @@ fn topic_owned_by_client(client_id: &str, topic: &str, is_subscribe: bool) -> bo
     false
 }
 
+fn has_dev_prefix_ci(id: &str) -> bool {
+    id.as_bytes()
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"dev_"))
+}
+
 pub struct CompositeAuth {
     password: PasswordAuth,
     static_devices: StaticDeviceAuth,
@@ -420,7 +433,27 @@ impl CompositeAuth {
     }
 
     pub fn has_static_device(&self, client_id: &str) -> bool {
-        self.static_devices.passwords.contains_key(client_id)
+        !has_dev_prefix_ci(client_id) && self.static_devices.passwords.contains_key(client_id)
+    }
+
+    /// Look up a `StaticDeviceAuth` credential entry `(canonical_key, password)`
+    /// matching `client_id` case-insensitively (preferring an exact key match,
+    /// with deterministic lexicographical tie-breaking on case-insensitive matches).
+    pub fn static_device_entry_ignore_ascii_case(&self, client_id: &str) -> Option<(&str, &str)> {
+        if let Some((k, v)) = self.static_devices.passwords.get_key_value(client_id) {
+            return Some((k.as_str(), v.as_str()));
+        }
+        self.static_devices
+            .passwords
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case(client_id))
+            .min_by(|(a, _), (b, _)| a.cmp(b))
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+    }
+
+    pub fn static_device_password(&self, client_id: &str) -> Option<&str> {
+        self.static_device_entry_ignore_ascii_case(client_id)
+            .map(|(_, v)| v)
     }
 
     pub fn legacy_salt_auths(&self) -> usize {
@@ -443,15 +476,21 @@ impl CompositeAuth {
 #[async_trait]
 impl AuthProvider for CompositeAuth {
     async fn authenticate(&self, connect: &Connect) -> Result<String, AuthError> {
-        // Try static device auth first (1st-gen .be devices)
-        if let Ok(id) = self.static_devices.authenticate(connect).await {
-            return Ok(id);
+        // Never allow `dev_*` usernames (controllable / OCPP devices) to
+        // authenticate on MQTT via StaticDeviceAuth (1st-gen .be static file);
+        // `dev_*` MQTT devices must authenticate through PasswordAuth (`token_v1`).
+        let is_dev_user = connect.username.as_deref().is_some_and(has_dev_prefix_ci);
+        if !is_dev_user {
+            // Try static device auth first (1st-gen .be devices)
+            if let Ok(id) = self.static_devices.authenticate(connect).await {
+                return Ok(id);
+            }
         }
         self.password.authenticate(connect).await
     }
 
     fn check_topic_access(&self, client_id: &str, topic: &str, is_subscribe: bool) -> AclResult {
-        if self.static_devices.passwords.contains_key(client_id) {
+        if !has_dev_prefix_ci(client_id) && self.static_devices.passwords.contains_key(client_id) {
             return self
                 .static_devices
                 .check_topic_access(client_id, topic, is_subscribe);
@@ -462,14 +501,14 @@ impl AuthProvider for CompositeAuth {
 
     fn resolve_ow_id(&self, client_id: &str) -> String {
         // Check if it's a known static device
-        if self.static_devices.passwords.contains_key(client_id) {
+        if !has_dev_prefix_ci(client_id) && self.static_devices.passwords.contains_key(client_id) {
             return self.static_devices.resolve_ow_id(client_id);
         }
         self.password.resolve_ow_id(client_id)
     }
 
     fn resolve_adapter(&self, client_id: &str) -> Option<String> {
-        if self.static_devices.passwords.contains_key(client_id) {
+        if !has_dev_prefix_ci(client_id) && self.static_devices.passwords.contains_key(client_id) {
             return None;
         }
         self.password.resolve_adapter(client_id)
@@ -1011,5 +1050,127 @@ mod tests {
                 .check_topic_access("3030F9FD9234", "BEPR/3030f9fd9234/+", false)
                 .allowed
         );
+    }
+
+    #[tokio::test]
+    async fn test_mqtt_password_auth_rejects_ocpp_registry_entries() {
+        let auth = CompositeAuth::new("test-salt".into());
+        let key40 = "0123456789abcdef0123456789abcdef01234567";
+        let key_hash = sha256_hex(key40.as_bytes());
+
+        auth.update_registry(vec![
+            registry::DeviceEntry::ocpp_auth_key_v1(
+                "dev_AUTEL01",
+                key_hash.clone(),
+                Some(crate::ocpp::ADAPTER_ID.to_string()),
+            ),
+            registry::DeviceEntry::ocpp_auth_key_v1("dev_OCPP_NO_ADAPTER", key_hash.clone(), None),
+            // Even a legacy token_v1 entry carrying the OCPP adapter must be blocked on MQTT.
+            registry::DeviceEntry::token_v1(
+                "dev_AUTEL_TOK",
+                key_hash.clone(),
+                Some(crate::ocpp::ADAPTER_ID.to_string()),
+            ),
+        ]);
+
+        for dev in ["dev_AUTEL01", "dev_OCPP_NO_ADAPTER", "dev_AUTEL_TOK"] {
+            let res = auth
+                .authenticate(&connect_pkt(dev, dev, key40.as_bytes()))
+                .await;
+            assert!(
+                matches!(res, Err(AuthError::InvalidCredentials)),
+                "expected MQTT auth rejection for OCPP device {dev}, got {res:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_mqtt_composite_auth_blocks_dev_entries_in_static_devices() {
+        let key40 = "0123456789abcdef0123456789abcdef01234567";
+        let key_hash = sha256_hex(key40.as_bytes());
+        let static_devices = StaticDeviceAuth::from_json_str(&format!(
+            r#"{{
+                "password": "be-password",
+                "devices": ["AA00BB11CC22"],
+                "extra_users": {{
+                    "dev_AUTEL_STATIC": "{key40}",
+                    "DEV_AUTEL_UPPER": "{key40}",
+                    "dev_AUTEL_BOTH": "{key40}"
+                }}
+            }}"#
+        ))
+        .unwrap();
+
+        // Direct StaticDeviceAuth rejects `dev_*` / `DEV_*` entries.
+        for dev in ["dev_AUTEL_STATIC", "DEV_AUTEL_UPPER"] {
+            assert!(matches!(
+                static_devices
+                    .authenticate(&connect_pkt(dev, dev, key40.as_bytes()))
+                    .await,
+                Err(AuthError::InvalidCredentials)
+            ));
+        }
+
+        let auth = CompositeAuth::with_static_devices("test-salt".into(), static_devices);
+        auth.update_registry(vec![
+            registry::DeviceEntry::ocpp_auth_key_v1(
+                "dev_AUTEL_BOTH",
+                key_hash,
+                Some(crate::ocpp::ADAPTER_ID.to_string()),
+            ),
+            registry::DeviceEntry::token_v1(
+                "dev_SHELLY_OK",
+                sha256_hex(b"shelly-secret"),
+                Some("shelly_gen2_mqtt".to_string()),
+            ),
+        ]);
+
+        // OCPP static `extra_users` entries (whether registry-backed or static-only)
+        // must NEVER authenticate on MQTT via CompositeAuth.
+        assert!(auth
+            .authenticate(&connect_pkt(
+                "dev_AUTEL_STATIC",
+                "dev_AUTEL_STATIC",
+                key40.as_bytes()
+            ))
+            .await
+            .is_err());
+        assert!(auth
+            .authenticate(&connect_pkt(
+                "DEV_AUTEL_UPPER",
+                "DEV_AUTEL_UPPER",
+                key40.as_bytes()
+            ))
+            .await
+            .is_err());
+        assert!(matches!(
+            auth.authenticate(&connect_pkt(
+                "dev_AUTEL_BOTH",
+                "dev_AUTEL_BOTH",
+                key40.as_bytes()
+            ))
+            .await,
+            Err(AuthError::InvalidCredentials)
+        ));
+
+        // Normal 1st-gen static device and token_v1 Shelly device still work.
+        assert_eq!(
+            auth.authenticate(&connect_pkt("AA00BB11CC22", "AA00BB11CC22", b"be-password"))
+                .await
+                .unwrap(),
+            "AA00BB11CC22"
+        );
+        assert_eq!(
+            auth.authenticate(&connect_pkt(
+                "dev_SHELLY_OK",
+                "dev_SHELLY_OK",
+                b"shelly-secret"
+            ))
+            .await
+            .unwrap(),
+            "dev_SHELLY_OK"
+        );
+        assert!(!auth.has_static_device("dev_AUTEL_STATIC"));
+        assert!(auth.has_static_device("AA00BB11CC22"));
     }
 }

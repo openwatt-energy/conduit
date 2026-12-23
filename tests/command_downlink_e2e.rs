@@ -76,6 +76,7 @@ async fn start_harness_full(
         influx_failed: Arc::new(AtomicUsize::new(0)),
         auth: auth.clone(),
         command_subs: command_subs.clone(),
+        ocpp_sessions: conduitd::ocpp::commands::OcppSessionRegistry::empty(),
         registry_config: RegistryConfig {
             url: registry_url,
             api_key: String::new(),
@@ -1343,6 +1344,7 @@ async fn issue198_e2e_mqtt_sys_config_updates_firmware_and_forwards_to_influx() 
         influx_failed: Arc::new(AtomicUsize::new(0)),
         auth,
         command_subs,
+        ocpp_sessions: conduitd::ocpp::commands::OcppSessionRegistry::empty(),
         registry_config: RegistryConfig {
             url: String::new(),
             api_key: String::new(),
