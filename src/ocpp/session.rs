@@ -92,6 +92,10 @@ pub struct Session {
     pub reset_pending: bool,
     /// Raw firmware string from the most recent `BootNotification` (MR2 gate).
     pub firmware_version: Option<String>,
+    /// Sanitized `chargePointVendor` from the most recent `BootNotification`.
+    pub vendor: Option<String>,
+    /// Sanitized `chargePointModel` from the most recent `BootNotification`.
+    pub model: Option<String>,
     /// Parsed Autel Charge Control / Power Control module versions (from
     /// `BootNotification.firmwareVersion` and/or optional `GetConfiguration` probe).
     pub module_versions: ModuleVersions,
@@ -111,6 +115,8 @@ impl Session {
             connector_state: None,
             reset_pending: false,
             firmware_version: None,
+            vendor: None,
+            model: None,
             module_versions: ModuleVersions::default(),
             last_activity: Instant::now(),
             next_transaction_id: 1,

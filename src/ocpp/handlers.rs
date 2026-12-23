@@ -52,9 +52,11 @@ fn boot_notification(session: &mut Session, payload: &Value, timestamp_ns: i64) 
         vec![("online".to_string(), FieldValue::Boolean(true))];
 
     if let Some(v) = bounded_string(payload, "chargePointVendor") {
+        session.vendor = Some(v.clone());
         fields.push(("vendor".to_string(), FieldValue::String(v)));
     }
     if let Some(v) = bounded_string(payload, "chargePointModel") {
+        session.model = Some(v.clone());
         fields.push(("model".to_string(), FieldValue::String(v)));
     }
     if let Some(v) = bounded_string(payload, "chargeBoxSerialNumber") {

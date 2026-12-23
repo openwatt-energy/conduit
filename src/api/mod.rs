@@ -1,3 +1,5 @@
+pub mod classification;
+
 use crate::auth::{constant_time_eq, is_p1_hex6, AuthProvider, CompositeAuth};
 use crate::config::{LimitsConfig, RegistryConfig};
 use crate::mqtt::protocol::Packet;
@@ -143,6 +145,7 @@ struct StatusResponse {
     tls_listener: bool,
     plain_listener: bool,
     connected_devices: usize,
+    connected_by_type: Vec<classification::ConnectedCategory>,
     messages_processed: usize,
     auth_failures: usize,
     legacy_salt_auths: usize,
@@ -158,15 +161,24 @@ struct StatusResponse {
 }
 
 async fn status(State(state): State<AppState>) -> Json<StatusResponse> {
+    let mqtt_sessions = state.stats.snapshot_active_mqtt_sessions();
+    let ocpp_sessions = state.ocpp_sessions.snapshot_sessions().await;
+    let registry = state.auth.registry();
+    let registry_entries = registry.len();
+    let (connected_devices, connected_by_type) = classification::build_connected_breakdown(
+        &mqtt_sessions,
+        &ocpp_sessions,
+        &registry,
+        |id| state.auth.has_static_device(id),
+    );
+
     Json(StatusResponse {
         version: env!("CARGO_PKG_VERSION"),
         uptime_secs: state.uptime.elapsed().as_secs(),
         tls_listener: state.tls_enabled,
         plain_listener: state.plain_enabled,
-        connected_devices: state
-            .stats
-            .connections
-            .load(std::sync::atomic::Ordering::Relaxed),
+        connected_devices,
+        connected_by_type,
         messages_processed: state
             .stats
             .messages_processed
@@ -189,7 +201,7 @@ async fn status(State(state): State<AppState>) -> Json<StatusResponse> {
         influx_failed: state
             .influx_failed
             .load(std::sync::atomic::Ordering::Relaxed),
-        registry_entries: state.auth.registry().len(),
+        registry_entries,
         recent_auth_failures: state.stats.recent_auth_failures.lock().unwrap().clone(),
         recent_parse_errors: state
             .stats
