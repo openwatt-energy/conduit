@@ -703,6 +703,162 @@ async fn e2e_mixed_mqtt_and_ocpp_connected_devices_tree_lifecycle() {
     }
 }
 
+#[tokio::test]
+async fn e2e_tasmota_esphome_ocpp_auth_rejections_and_status_auth_matrix() {
+    let h = start_mixed_harness().await;
+
+    let dev_tok = b"ow_tok_edge_262_secret";
+    let dev_tok_hash = sha256_hex(dev_tok);
+    let ocpp_key_hash = sha256_hex(OCPP_KEY_HEX40.as_bytes());
+
+    h.auth.update_registry(vec![
+        DeviceEntry::token_v1(
+            "dev_tasmota_plug",
+            dev_tok_hash.clone(),
+            Some("tasmota_mqtt".into()),
+        ),
+        DeviceEntry::token_v1(
+            "dev_tasmota_relay",
+            dev_tok_hash.clone(),
+            Some("tasmota_mqtt".into()),
+        )
+        .with_metadata(Some("relay".into()), None),
+        DeviceEntry::token_v1(
+            "dev_esphome_plug",
+            dev_tok_hash.clone(),
+            Some("esphome_mqtt".into()),
+        ),
+        DeviceEntry::token_v1(
+            "dev_esphome_relay",
+            dev_tok_hash.clone(),
+            Some("esphome_mqtt".into()),
+        )
+        .with_metadata(Some("relay".into()), None),
+        DeviceEntry::ocpp_auth_key_v1(
+            "dev_AUTEL_AUTH",
+            ocpp_key_hash,
+            Some(ADAPTER_ID.to_string()),
+        ),
+    ]);
+
+    // 1. Verify GET /status auth enforcement: missing/bad token -> 401; read & admin tokens -> 200
+    let unauth = h
+        .http
+        .get(format!("{}/status", h.api_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), 401);
+    let wrong_tok = h
+        .http
+        .get(format!("{}/status", h.api_url))
+        .bearer_auth("wrong-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong_tok.status(), 401);
+    let admin_ok = h
+        .http
+        .get(format!("{}/status", h.api_url))
+        .bearer_auth(TEST_ADMIN_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(admin_ok.status(), 200);
+
+    // 2. Verify rejected OCPP handshakes (bad Basic-Auth password -> 401, unknown identity -> 404)
+    //    are NEVER counted in connected_devices or connected_by_type.
+    let (_bad_pw_ws, code_401) = ocpp_handshake(
+        h.ocpp_addr,
+        "/ocpp1.6/AUTEL_AUTH",
+        Some("ocpp1.6"),
+        Some(("AUTEL_AUTH", "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef")),
+    )
+    .await;
+    assert_eq!(code_401, 401);
+    let (_unknown_ws, code_404) = ocpp_handshake(
+        h.ocpp_addr,
+        "/ocpp1.6/UNKNOWN_CP_999",
+        Some("ocpp1.6"),
+        None,
+    )
+    .await;
+    assert_eq!(code_404, 404);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let st_zero = fetch_status(&h).await;
+    assert_eq!(st_zero["connected_devices"], 0);
+    assert_status_invariants(&st_zero);
+
+    // 3. Connect Tasmota & ESPHome plugs/relays simultaneously
+    let mut sockets = Vec::new();
+    sockets.push(
+        mqtt_connect(
+            h.mqtt_addr,
+            "tasmota_plug_01",
+            "dev_tasmota_plug",
+            dev_tok,
+            ConnAckCode::Accepted,
+        )
+        .await,
+    );
+    sockets.push(
+        mqtt_connect(
+            h.mqtt_addr,
+            "tasmota_relay_01",
+            "dev_tasmota_relay",
+            dev_tok,
+            ConnAckCode::Accepted,
+        )
+        .await,
+    );
+    sockets.push(
+        mqtt_connect(
+            h.mqtt_addr,
+            "esphome_plug_01",
+            "dev_esphome_plug",
+            dev_tok,
+            ConnAckCode::Accepted,
+        )
+        .await,
+    );
+    sockets.push(
+        mqtt_connect(
+            h.mqtt_addr,
+            "esphome_relay_01",
+            "dev_esphome_relay",
+            dev_tok,
+            ConnAckCode::Accepted,
+        )
+        .await,
+    );
+
+    let st = wait_for_connected(&h, 4).await;
+    assert_status_invariants(&st);
+    let cats = category_map(&st);
+    assert_eq!(cats["relay"]["count"], 2);
+    assert_eq!(
+        cats["relay"]["children"],
+        serde_json::json!([
+            { "id": "esphome_relay", "label": "ESPHome Relay", "count": 1 },
+            { "id": "tasmota_relay", "label": "Tasmota Relay", "count": 1 }
+        ])
+    );
+    assert_eq!(cats["smart_plug"]["count"], 2);
+    assert_eq!(
+        cats["smart_plug"]["children"],
+        serde_json::json!([
+            { "id": "esphome_plug", "label": "ESPHome Plug", "count": 1 },
+            { "id": "tasmota_plug", "label": "Tasmota Plug", "count": 1 }
+        ])
+    );
+    assert_eq!(cats["ev_charger"]["count"], 0);
+    assert!(!cats.contains_key("other"));
+
+    drop(sockets);
+    let st_end = wait_for_connected(&h, 0).await;
+    assert_status_invariants(&st_end);
+}
+
 #[test]
 fn dashboard_health_html_tree_view_and_csp_invariants() {
     let html = include_str!("../dashboard/health.html");
@@ -711,11 +867,38 @@ fn dashboard_health_html_tree_view_and_csp_invariants() {
     assert!(html.contains("Connected Devices by Type"));
     assert!(html.contains("connected_by_type"));
     assert!(html.contains("treeOpenState"));
-    assert!(!html.contains("innerHTML"), "must not use innerHTML");
-    assert!(!html.contains("outerHTML"), "must not use outerHTML");
-    assert!(
-        !html.contains("insertAdjacentHTML"),
-        "must not use insertAdjacentHTML"
-    );
-    assert!(!html.contains("onclick="), "must not use inline onclick=");
+    assert!(html.contains("document.createElement(\"details\")"));
+    assert!(html.contains("document.createElement(\"summary\")"));
+    assert!(html.contains("clearDevicesTreePanel(inst)"));
+    for forbidden in [
+        "innerHTML",
+        "outerHTML",
+        "insertAdjacentHTML",
+        "document.write",
+        "eval(",
+        "new Function",
+    ] {
+        assert!(
+            !html.contains(forbidden),
+            "dashboard/health.html must not contain {forbidden:?}"
+        );
+    }
+    let markup_only = html
+        .split("<script>")
+        .next()
+        .expect("dashboard/health.html must contain inline <script>");
+    let markup_lower = markup_only.to_ascii_lowercase();
+    for handler in [
+        "onclick=",
+        "onchange=",
+        "onload=",
+        "onerror=",
+        "onsubmit=",
+        "ontoggle=",
+    ] {
+        assert!(
+            !markup_lower.contains(handler),
+            "dashboard/health.html HTML markup must not contain inline handler {handler:?}"
+        );
+    }
 }

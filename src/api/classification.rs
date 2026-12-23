@@ -1050,4 +1050,75 @@ mod tests {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'));
         assert!(child.label.bytes().all(|b| (0x20..=0x7E).contains(&b)));
     }
+
+    #[test]
+    fn test_mqtt_registry_model_dynamic_subtype_cardinality_cap() {
+        let mut registry = Vec::new();
+        let mut mqtt = Vec::new();
+        // 35 distinct custom relay models -> top 32 retained deterministically, 3 folded to relay_other
+        for i in 0..35 {
+            let dev_id = format!("dev_rel_{i:02}");
+            registry.push(
+                DeviceEntry::token_v1(&dev_id, "a".repeat(64), Some("generic_mqtt".into()))
+                    .with_metadata(Some("relay".into()), Some(format!("Acme Relay {i:02}"))),
+            );
+            mqtt.push(mqtt_sess(&dev_id, &format!("cid_{i:02}"), None));
+        }
+
+        let (total, cats) = build_connected_breakdown(&mqtt, &[], &registry, |_| false);
+        assert_eq!(total, 35);
+        assert_invariants(total, &cats);
+
+        let relay = find_cat(&cats, "relay");
+        assert_eq!(relay.count, 35);
+        let overflow = relay
+            .children
+            .iter()
+            .find(|c| c.id == "relay_other")
+            .expect("overflow subtype relay_other must be emitted");
+        assert_eq!(overflow.label, "Other Relay");
+        assert_eq!(overflow.count, 3);
+        let dynamic_count = relay
+            .children
+            .iter()
+            .filter(|c| c.id != "relay_other")
+            .count();
+        assert_eq!(dynamic_count, MAX_DYNAMIC_SUBTYPES);
+    }
+
+    #[test]
+    fn test_ocpp_edge_cases_model_only_autel_other_collision_and_case_insensitive_registry() {
+        let registry = vec![DeviceEntry::ocpp_auth_key_v1(
+            "dev_AUTEL_UPPER",
+            "a".repeat(64),
+            Some(crate::ocpp::ADAPTER_ID.to_string()),
+        )];
+        let ocpp = vec![
+            // Case-insensitive ow_id lookup against uppercase registry dongle
+            ocpp_sess("dev_autel_upper", None, None),
+            // Vendor missing, model contains MaxiCharger -> still Autel MaxiCharger
+            ocpp_sess("dev_AUTEL_MODEL_ONLY", None, Some("MaxiCharger AC Ultra")),
+            // Vendor "Other" collides with ocpp_other -> folds cleanly into known overflow bucket
+            ocpp_sess("dev_OTHER_VENDOR", Some("Other"), None),
+            // Non-ASCII / punctuation-only vendor -> safely falls back to ocpp_generic / ocpp_other without empty id
+            ocpp_sess("dev_EMOJI_VENDOR", Some("⚡⚡⚡"), None),
+            ocpp_sess("dev_PUNCT_VENDOR", Some("---"), None),
+        ];
+
+        let (total, cats) = build_connected_breakdown(&[], &ocpp, &registry, |_| false);
+        assert_eq!(total, 5);
+        assert_invariants(total, &cats);
+
+        let ev = find_cat(&cats, "ev_charger");
+        assert_eq!(ev.count, 5);
+        let find_sub = |id: &str| {
+            ev.children
+                .iter()
+                .find(|c| c.id == id)
+                .unwrap_or_else(|| panic!("missing subtype {id}: {:?}", ev.children))
+        };
+        assert_eq!(find_sub("autel_maxicharger").count, 2);
+        assert_eq!(find_sub("ocpp_other").count, 2);
+        assert_eq!(find_sub("ocpp_generic").count, 1);
+    }
 }
