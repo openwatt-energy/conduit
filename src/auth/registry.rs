@@ -6,11 +6,11 @@ pub struct DeviceEntry {
     #[serde(alias = "device_id")]
     pub dongle: String,
     pub auth: String,
-    /// SHA-256 hex digest for `auth == "token_v1"` devices.
+    /// SHA-256 hex digest for `auth == "token_v1"` or `auth == "ocpp_auth_key_v1"` devices.
     /// Never serialized out of Conduit (e.g. `/admin/clients`) and redacted in `Debug`.
     #[serde(default, skip_serializing)]
     pub token_hash: Option<String>,
-    /// Optional protocol adapter identifier (e.g. `"shelly_gen2_mqtt"`, `"generic_mqtt"`).
+    /// Optional protocol adapter identifier (e.g. `"shelly_gen2_mqtt"`, `"autel_maxicharger_ocpp16j"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adapter: Option<String>,
 }
@@ -49,6 +49,23 @@ impl DeviceEntry {
         Self {
             dongle: device_id.into(),
             auth: "token_v1".to_string(),
+            token_hash: Some(token_hash.into()),
+            adapter,
+        }
+    }
+
+    /// Construct an `ocpp_auth_key_v1` OCPP 1.6-J charge point registry entry.
+    ///
+    /// `token_hash` is the 64-char lowercase SHA-256 hex digest of the
+    /// lowercased 40-hex OCPP 1.6-J authorization key.
+    pub fn ocpp_auth_key_v1(
+        device_id: impl Into<String>,
+        token_hash: impl Into<String>,
+        adapter: Option<String>,
+    ) -> Self {
+        Self {
+            dongle: device_id.into(),
+            auth: crate::ocpp::OCPP_AUTH_KEY_V1.to_string(),
             token_hash: Some(token_hash.into()),
             adapter,
         }
@@ -160,5 +177,16 @@ mod tests {
         let dbg = format!("{entry:?}");
         assert!(!dbg.contains(&secret_hash));
         assert!(dbg.contains("[REDACTED]"));
+
+        let ocpp_entry = DeviceEntry::ocpp_auth_key_v1(
+            "dev_SN123",
+            secret_hash.clone(),
+            Some("autel_maxicharger_ocpp16j".into()),
+        );
+        let ocpp_serialized = serde_json::to_string(&ocpp_entry).unwrap();
+        assert!(!ocpp_serialized.contains(&secret_hash));
+        assert!(!ocpp_serialized.contains("token_hash"));
+        assert!(ocpp_serialized.contains("ocpp_auth_key_v1"));
+        assert!(ocpp_serialized.contains("autel_maxicharger_ocpp16j"));
     }
 }

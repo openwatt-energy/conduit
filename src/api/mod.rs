@@ -21,6 +21,7 @@ pub struct AppState {
     pub influx_failed: Arc<std::sync::atomic::AtomicUsize>,
     pub auth: Arc<CompositeAuth>,
     pub command_subs: Arc<tokio::sync::RwLock<HashMap<String, mpsc::UnboundedSender<Packet>>>>,
+    pub ocpp_sessions: crate::ocpp::commands::OcppSessionRegistry,
     pub registry_config: RegistryConfig,
     pub admin_token: String,
     pub read_token: String,
@@ -866,18 +867,42 @@ async fn command_send(
     }
     let payload_len = payload_bytes.len();
 
-    let (resolved_device_id, tx) = {
+    let mqtt_target = {
         let subs = state.command_subs.read().await;
-        match resolve_command_target(&device_id, &subs, &state.auth) {
-            ResolveResult::Connected(resolved, tx) => (resolved, tx),
-            ResolveResult::Ambiguous => {
-                return Err(err_response(StatusCode::CONFLICT, "ambiguous device alias"));
+        resolve_command_target(&device_id, &subs, &state.auth)
+    };
+
+    let (resolved_device_id, tx) = match mqtt_target {
+        ResolveResult::Connected(resolved, tx) => (resolved, tx),
+        ResolveResult::Ambiguous => {
+            return Err(err_response(StatusCode::CONFLICT, "ambiguous device alias"));
+        }
+        other => {
+            // Not connected on MQTT: check active OCPP session first, then known
+            // offline OCPP device (503), before falling back to MQTT offline/unknown.
+            if state.ocpp_sessions.is_connected(&device_id).await {
+                return dispatch_ocpp_command(&state, &device_id, &body.payload).await;
             }
-            ResolveResult::Offline => {
-                return Err(err_response(StatusCode::CONFLICT, "device not connected"));
+            if state
+                .ocpp_sessions
+                .is_known_ocpp_device(&device_id, &state.auth)
+            {
+                return Err((
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(serde_json::json!({
+                        "error": "charger offline",
+                        "device_id": device_id,
+                    })),
+                ));
             }
-            ResolveResult::Unknown => {
-                return Err(err_response(StatusCode::NOT_FOUND, "device not found"));
+            match other {
+                ResolveResult::Offline => {
+                    return Err(err_response(StatusCode::CONFLICT, "device not connected"));
+                }
+                ResolveResult::Unknown => {
+                    return Err(err_response(StatusCode::NOT_FOUND, "device not found"));
+                }
+                ResolveResult::Connected(_, _) | ResolveResult::Ambiguous => unreachable!(),
             }
         }
     };
@@ -935,6 +960,134 @@ async fn command_send(
         "topic": topic,
         "qos": qos,
     })))
+}
+
+async fn dispatch_ocpp_command(
+    state: &AppState,
+    device_id: &str,
+    payload: &serde_json::Value,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    use crate::ocpp::commands::{
+        parse_capability_envelope, CommandDispatchError, CommandMetadata, OcppReply,
+    };
+
+    let cmd = parse_capability_envelope(payload)
+        .map_err(|e| err_response(StatusCode::BAD_REQUEST, &e.to_string()))?;
+
+    let result = state
+        .ocpp_sessions
+        .dispatch(device_id, cmd)
+        .await
+        .map_err(|err| match err {
+            CommandDispatchError::Validation(msg) => err_response(StatusCode::BAD_REQUEST, &msg),
+            CommandDispatchError::FirmwareUnsupported {
+                reason,
+                firmware_version,
+                charge_control,
+                power_control,
+            } => (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({
+                    "error": reason,
+                    "firmware_version": firmware_version,
+                    "charge_control": charge_control,
+                    "power_control": power_control,
+                })),
+            ),
+            CommandDispatchError::ChargerOffline => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({
+                    "error": "charger offline",
+                    "device_id": device_id,
+                })),
+            ),
+            CommandDispatchError::ChargerDisconnected => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({
+                    "error": "charger disconnected",
+                    "device_id": device_id,
+                })),
+            ),
+            CommandDispatchError::ChargerBusy => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({
+                    "error": "charger command queue full",
+                    "device_id": device_id,
+                })),
+            ),
+            CommandDispatchError::Timeout { capability, action } => (
+                StatusCode::GATEWAY_TIMEOUT,
+                Json(serde_json::json!({
+                    "error": "ocpp command timed out",
+                    "device_id": device_id,
+                    "capability": capability,
+                    "action": action,
+                })),
+            ),
+        })?;
+
+    match result.reply {
+        OcppReply::CallResult(resp_payload) => {
+            let status = resp_payload
+                .get("status")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Unknown");
+            if status == "Accepted" {
+                let CommandMetadata::SetAmps {
+                    requested_amps,
+                    applied_amps,
+                    clamped,
+                } = result.metadata;
+                tracing::info!(
+                    device_id = %device_id,
+                    resolved_device_id = %result.ow_id,
+                    capability = result.capability,
+                    action = result.action,
+                    requested_amps,
+                    applied_amps,
+                    clamped,
+                    "OCPP command accepted"
+                );
+                Ok(Json(serde_json::json!({
+                    "status": "Accepted",
+                    "device_id": device_id,
+                    "resolved_device_id": result.ow_id,
+                    "capability": result.capability,
+                    "action": result.action,
+                    "requested_amps": requested_amps,
+                    "applied_amps": applied_amps,
+                    "clamped": clamped,
+                })))
+            } else {
+                Err((
+                    StatusCode::BAD_GATEWAY,
+                    Json(serde_json::json!({
+                        "error": "charger rejected command",
+                        "status": status,
+                        "device_id": device_id,
+                        "capability": result.capability,
+                        "action": result.action,
+                    })),
+                ))
+            }
+        }
+        OcppReply::CallError {
+            error_code,
+            error_description,
+            error_details,
+        } => Err((
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({
+                "error": "ocpp call error",
+                "ocpp_error_code": error_code,
+                "ocpp_error_description": error_description,
+                "ocpp_error_details": error_details,
+                "device_id": device_id,
+                "capability": result.capability,
+                "action": result.action,
+            })),
+        )),
+    }
 }
 
 pub fn format_command_topic(client_id: &str) -> String {
@@ -1117,6 +1270,7 @@ mod tests {
             influx_failed: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             auth,
             command_subs,
+            ocpp_sessions: crate::ocpp::commands::OcppSessionRegistry::empty(),
             registry_config: RegistryConfig {
                 url: registry_url,
                 api_key: "reg-key".into(),
@@ -1500,6 +1654,7 @@ mod tests {
             influx_failed: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             auth,
             command_subs: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            ocpp_sessions: crate::ocpp::commands::OcppSessionRegistry::empty(),
             registry_config: RegistryConfig {
                 url: String::new(),
                 api_key: String::new(),
@@ -1562,6 +1717,7 @@ mod tests {
             influx_failed: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             auth: Arc::new(CompositeAuth::new("unit-test-salt".into())),
             command_subs: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            ocpp_sessions: crate::ocpp::commands::OcppSessionRegistry::empty(),
             registry_config: RegistryConfig {
                 url: String::new(),
                 api_key: String::new(),

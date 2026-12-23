@@ -28,17 +28,30 @@ pub enum Frame {
         action: String,
         payload: Value,
     },
-    /// Central System -> Charge Point result (unexpected inbound; ignored).
-    CallResult { message_id: String },
-    /// Central System -> Charge Point error (unexpected inbound; ignored).
-    CallError { message_id: String },
+    /// Charge Point -> Central System reply to an outbound CALL.
+    CallResult { message_id: String, payload: Value },
+    /// Charge Point -> Central System error reply to an outbound CALL.
+    CallError {
+        message_id: String,
+        error_code: String,
+        error_description: String,
+        error_details: Value,
+    },
+}
+
+/// Normalize missing or `null` JSON payloads to an empty object `{}`.
+fn normalize_object_payload(val: Option<&Value>) -> Value {
+    match val {
+        Some(v) if !v.is_null() => v.clone(),
+        _ => Value::Object(serde_json::Map::new()),
+    }
 }
 
 /// Parse an inbound OCPP-J text frame.
 ///
-/// Returns `Ok(None)` for frames that require no answer (inbound CALLRESULT /
-/// CALLERROR) and for unknown message types, so the caller simply skips them.
-/// Returns `Err` for a malformed envelope.
+/// Returns `Ok(None)` for unknown message type ids so the caller simply skips
+/// them without tearing down the WebSocket. Returns `Err` for a malformed
+/// envelope.
 pub fn parse(text: &str) -> Result<Option<Frame>, String> {
     let value: Value =
         serde_json::from_str(text).map_err(|e| format!("invalid OCPP-J JSON: {e}"))?;
@@ -60,25 +73,52 @@ pub fn parse(text: &str) -> Result<Option<Frame>, String> {
                 .get(2)
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| "missing OCPP-J action".to_string())?;
-            // Empty payloads are `{}`, never `null`.
-            let payload = match arr.get(3) {
-                Some(v) if !v.is_null() => v.clone(),
-                _ => Value::Object(serde_json::Map::new()),
-            };
+            let payload = normalize_object_payload(arr.get(3));
             Ok(Some(Frame::Call {
                 message_id: message_id.to_string(),
                 action: action.to_string(),
                 payload,
             }))
         }
-        MESSAGE_TYPE_CALLRESULT => Ok(Some(Frame::CallResult {
-            message_id: message_id.to_string(),
-        })),
-        MESSAGE_TYPE_CALLERROR => Ok(Some(Frame::CallError {
-            message_id: message_id.to_string(),
-        })),
+        MESSAGE_TYPE_CALLRESULT => {
+            let payload = normalize_object_payload(arr.get(2));
+            Ok(Some(Frame::CallResult {
+                message_id: message_id.to_string(),
+                payload,
+            }))
+        }
+        MESSAGE_TYPE_CALLERROR => {
+            let error_code = arr
+                .get(2)
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let error_description = arr
+                .get(3)
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let error_details = normalize_object_payload(arr.get(4));
+            Ok(Some(Frame::CallError {
+                message_id: message_id.to_string(),
+                error_code,
+                error_description,
+                error_details,
+            }))
+        }
         _ => Ok(None),
     }
+}
+
+/// Serialize a Central System -> Charge Point `CALL` frame.
+pub fn call(message_id: &str, action: &str, payload: &Value) -> String {
+    serde_json::to_string(&serde_json::json!([
+        MESSAGE_TYPE_CALL,
+        message_id,
+        action,
+        payload
+    ]))
+    .unwrap_or_else(|_| "[]".to_string())
 }
 
 /// Serialize a `CALLRESULT` frame.
@@ -147,15 +187,71 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_callresult_calls_error_and_unknown_ignored() {
-        assert!(matches!(
-            parse(r#"[3, "id-1", {"status":"Accepted"}]"#).unwrap(),
-            Some(Frame::CallResult { .. })
-        ));
-        assert!(matches!(
-            parse(r#"[4, "id-1", "NotSupported", "nope", {}]"#).unwrap(),
-            Some(Frame::CallError { .. })
-        ));
+    fn test_parse_callresult_and_callerror_full_and_missing_fields() {
+        match parse(r#"[3, "id-1", {"status":"Accepted"}]"#)
+            .unwrap()
+            .unwrap()
+        {
+            Frame::CallResult {
+                message_id,
+                payload,
+            } => {
+                assert_eq!(message_id, "id-1");
+                assert_eq!(payload["status"], "Accepted");
+            }
+            other => panic!("expected CallResult, got {other:?}"),
+        }
+
+        // Missing or null CallResult payload normalizes to `{}`.
+        for raw in [r#"[3, "id-2"]"#, r#"[3, "id-2", null]"#] {
+            match parse(raw).unwrap().unwrap() {
+                Frame::CallResult {
+                    message_id,
+                    payload,
+                } => {
+                    assert_eq!(message_id, "id-2");
+                    assert_eq!(payload, serde_json::json!({}));
+                }
+                other => panic!("expected CallResult, got {other:?}"),
+            }
+        }
+
+        match parse(r#"[4, "id-3", "NotSupported", "nope", {"hint":"v1"}]"#)
+            .unwrap()
+            .unwrap()
+        {
+            Frame::CallError {
+                message_id,
+                error_code,
+                error_description,
+                error_details,
+            } => {
+                assert_eq!(message_id, "id-3");
+                assert_eq!(error_code, "NotSupported");
+                assert_eq!(error_description, "nope");
+                assert_eq!(error_details["hint"], "v1");
+            }
+            other => panic!("expected CallError, got {other:?}"),
+        }
+
+        // Truncated or null fields in CallError normalize safely without panic.
+        for raw in [r#"[4, "id-4"]"#, r#"[4, "id-4", null, null, null]"#] {
+            match parse(raw).unwrap().unwrap() {
+                Frame::CallError {
+                    message_id,
+                    error_code,
+                    error_description,
+                    error_details,
+                } => {
+                    assert_eq!(message_id, "id-4");
+                    assert_eq!(error_code, "");
+                    assert_eq!(error_description, "");
+                    assert_eq!(error_details, serde_json::json!({}));
+                }
+                other => panic!("expected CallError, got {other:?}"),
+            }
+        }
+
         // Unknown message type id -> Ok(None).
         assert!(parse(r#"[9, "id-1", "whatever"]"#).unwrap().is_none());
     }
@@ -171,7 +267,13 @@ mod tests {
     }
 
     #[test]
-    fn test_call_result_and_call_error_serialization() {
+    fn test_call_call_result_and_call_error_serialization() {
+        let call_payload = serde_json::json!({"connectorId": 0});
+        assert_eq!(
+            call("cs-1", "SetChargingProfile", &call_payload),
+            r#"[2,"cs-1","SetChargingProfile",{"connectorId":0}]"#
+        );
+
         let payload = serde_json::json!({"status": "Accepted"});
         assert_eq!(
             call_result("abc-123", &payload),

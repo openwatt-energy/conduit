@@ -38,7 +38,7 @@ fn decode_hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
-fn decode_sha256_hex(hex: &str) -> Option<[u8; 32]> {
+pub(crate) fn decode_sha256_hex(hex: &str) -> Option<[u8; 32]> {
     let bytes = hex.as_bytes();
     if bytes.len() != 64 {
         return None;
@@ -222,6 +222,13 @@ impl AuthProvider for PasswordAuth {
         let entry = registry.iter().find(|e| e.dongle == *username);
 
         match entry {
+            Some(entry)
+                if entry.auth == crate::ocpp::OCPP_AUTH_KEY_V1
+                    || entry.adapter.as_deref() == Some(crate::ocpp::ADAPTER_ID) =>
+            {
+                // OCPP charge point credentials must never authenticate on the MQTT lane.
+                return Err(AuthError::InvalidCredentials);
+            }
             Some(entry) if entry.auth == "openwatt_salt_v1" => {
                 match self.verify_password(username, password) {
                     SaltMatch::Primary => return Ok(username.clone()),
@@ -421,6 +428,13 @@ impl CompositeAuth {
 
     pub fn has_static_device(&self, client_id: &str) -> bool {
         self.static_devices.passwords.contains_key(client_id)
+    }
+
+    pub fn static_device_password(&self, client_id: &str) -> Option<&str> {
+        self.static_devices
+            .passwords
+            .get(client_id)
+            .map(String::as_str)
     }
 
     pub fn legacy_salt_auths(&self) -> usize {
@@ -1011,5 +1025,37 @@ mod tests {
                 .check_topic_access("3030F9FD9234", "BEPR/3030f9fd9234/+", false)
                 .allowed
         );
+    }
+
+    #[tokio::test]
+    async fn test_mqtt_password_auth_rejects_ocpp_registry_entries() {
+        let auth = CompositeAuth::new("test-salt".into());
+        let key40 = "0123456789abcdef0123456789abcdef01234567";
+        let key_hash = sha256_hex(key40.as_bytes());
+
+        auth.update_registry(vec![
+            registry::DeviceEntry::ocpp_auth_key_v1(
+                "dev_AUTEL01",
+                key_hash.clone(),
+                Some(crate::ocpp::ADAPTER_ID.to_string()),
+            ),
+            registry::DeviceEntry::ocpp_auth_key_v1("dev_OCPP_NO_ADAPTER", key_hash.clone(), None),
+            // Even a legacy token_v1 entry carrying the OCPP adapter must be blocked on MQTT.
+            registry::DeviceEntry::token_v1(
+                "dev_AUTEL_TOK",
+                key_hash.clone(),
+                Some(crate::ocpp::ADAPTER_ID.to_string()),
+            ),
+        ]);
+
+        for dev in ["dev_AUTEL01", "dev_OCPP_NO_ADAPTER", "dev_AUTEL_TOK"] {
+            let res = auth
+                .authenticate(&connect_pkt(dev, dev, key40.as_bytes()))
+                .await;
+            assert!(
+                matches!(res, Err(AuthError::InvalidCredentials)),
+                "expected MQTT auth rejection for OCPP device {dev}, got {res:?}"
+            );
+        }
     }
 }

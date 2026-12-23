@@ -78,6 +78,7 @@ async fn start_harness_with_registry(registry_url: String) -> DeviceHarness {
         influx_failed: Arc::new(AtomicUsize::new(0)),
         auth: auth.clone(),
         command_subs,
+        ocpp_sessions: conduitd::ocpp::commands::OcppSessionRegistry::empty(),
         registry_config: RegistryConfig {
             url: registry_url,
             api_key: "test-registry-key".into(),
