@@ -410,11 +410,13 @@ async fn test_duplicate_message_ids_are_acked_independently() {
 // ---------------------------------------------------------------------------
 
 const TEST_ADMIN_TOKEN: &str = "test-ocpp-admin-token";
+const TEST_READ_TOKEN: &str = "test-ocpp-read-token";
 
 struct TestHarness {
     ocpp_addr: std::net::SocketAddr,
     api_base: String,
     sessions: conduitd::ocpp::commands::OcppSessionRegistry,
+    influx_rx: mpsc::Receiver<ParsedReading>,
 }
 
 async fn spawn_harness(
@@ -426,7 +428,7 @@ async fn spawn_harness(
     let ocpp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let ocpp_addr = ocpp_listener.local_addr().unwrap();
 
-    let (influx_tx, _influx_rx) = mpsc::channel(64);
+    let (influx_tx, influx_rx) = mpsc::channel(64);
     let sessions = conduitd::ocpp::commands::OcppSessionRegistry::new(
         command_timeout,
         Some(std::sync::Arc::new(registry.clone())),
@@ -456,7 +458,7 @@ async fn spawn_harness(
             reload_interval_secs: None,
         },
         admin_token: TEST_ADMIN_TOKEN.to_string(),
-        read_token: String::new(),
+        read_token: TEST_READ_TOKEN.to_string(),
         limits: conduitd::config::LimitsConfig {
             max_connections: 64,
             max_payload_bytes: 65536,
@@ -479,6 +481,7 @@ async fn spawn_harness(
         ocpp_addr,
         api_base: format!("http://{api_addr}"),
         sessions,
+        influx_rx,
     }
 }
 
@@ -1485,4 +1488,432 @@ async fn test_mr2_concurrent_set_amps_correlate_independently() {
         (s1 == 200 && s2 == 502) || (s1 == 502 && s2 == 200),
         "expected one 200 and one 502, got s1={s1}, s2={s2}"
     );
+}
+
+#[tokio::test]
+async fn test_mr2_edge_cases_authz_boundaries_missing_status_and_interleaved_meter_values() {
+    let auth = std::sync::Arc::new(conduitd::auth::CompositeAuth::new("test-salt".into()));
+    let registry = IdentityRegistry::from_static(vec!["AUTEL_EDGE".to_string()]);
+    let mut harness = spawn_harness(
+        auth,
+        registry,
+        Duration::from_secs(3),
+        listener::OcppListenerOptions::default(),
+    )
+    .await;
+
+    let mut stream = connect(harness.ocpp_addr).await;
+    assert_eq!(
+        handshake(&mut stream, "/ocpp1.6/AUTEL_EDGE", Some("ocpp1.6"))
+            .await
+            .0,
+        101
+    );
+    wait_until_connected(&harness.sessions, "dev_AUTEL_EDGE").await;
+
+    let http = reqwest::Client::new();
+    let url = format!("{}/command/dev_AUTEL_EDGE", harness.api_base);
+    let valid_body = serde_json::json!({
+        "payload": { "capability": "set_amps", "args": { "amps": 16 } }
+    });
+
+    // 1. Admin authz enforced on OCPP commands: missing -> 401, read-only token -> 403, qos > 1 -> 400.
+    let r_unauth = http.post(&url).json(&valid_body).send().await.unwrap();
+    assert_eq!(r_unauth.status(), 401);
+
+    let r_read = http
+        .post(&url)
+        .bearer_auth(TEST_READ_TOKEN)
+        .json(&valid_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_read.status(), 403);
+
+    let r_qos2 = http
+        .post(&url)
+        .bearer_auth(TEST_ADMIN_TOKEN)
+        .json(&serde_json::json!({
+            "payload": { "capability": "set_amps", "args": { "amps": 16 } },
+            "qos": 2
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_qos2.status(), 400);
+    assert_no_frame(&mut stream, Duration::from_millis(100)).await;
+
+    // 2. Explicit topic (even non-MQTT-ACL) + qos=1 + connector_id=0/null + exact boundary amps.
+    for (req_body, exp_applied, exp_clamped) in [
+        (
+            serde_json::json!({
+                "payload": { "capability": "set_amps", "args": { "amps": 5.99, "connector_id": 0 } },
+                "topic": "SOME/UNRELATED/TOPIC",
+                "qos": 1
+            }),
+            0.0,
+            true,
+        ),
+        (
+            serde_json::json!({
+                "payload": { "capability": "set_amps", "args": { "amps": 6.0, "connector_id": null } }
+            }),
+            6.0,
+            false,
+        ),
+        (
+            serde_json::json!({
+                "payload": { "capability": "set_amps", "args": { "amps": 32.0 } }
+            }),
+            32.0,
+            false,
+        ),
+    ] {
+        let req_fut = http
+            .post(&url)
+            .bearer_auth(TEST_ADMIN_TOKEN)
+            .json(&req_body)
+            .send();
+        let (resp, ()) = tokio::join!(req_fut, async {
+            let (msg_id, action, payload) = recv_call(&mut stream).await;
+            assert_eq!(action, "SetChargingProfile");
+            assert_eq!(
+                payload["csChargingProfiles"]["chargingProfileKind"],
+                "Absolute"
+            );
+            assert_eq!(
+                payload["csChargingProfiles"]["chargingSchedule"]["chargingSchedulePeriod"][0]
+                    ["limit"],
+                exp_applied
+            );
+            send_text(
+                &mut stream,
+                &serde_json::json!([3, msg_id, {"status": "Accepted"}]).to_string(),
+            )
+            .await;
+        });
+        let resp = resp.unwrap();
+        assert_eq!(resp.status(), 200);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["applied_amps"], exp_applied);
+        assert_eq!(body["clamped"], exp_clamped);
+    }
+
+    // 3. CALLRESULT with missing or unexpected status -> 502 Bad Gateway.
+    for (reply_payload, expected_status) in [
+        (serde_json::json!({}), "Unknown"),
+        (serde_json::json!({"status": "Scheduled"}), "Scheduled"),
+    ] {
+        let req_fut = http
+            .post(&url)
+            .bearer_auth(TEST_ADMIN_TOKEN)
+            .json(&valid_body)
+            .send();
+        let (resp, ()) = tokio::join!(req_fut, async {
+            let (msg_id, _, _) = recv_call(&mut stream).await;
+            send_text(
+                &mut stream,
+                &serde_json::json!([3, msg_id, reply_payload]).to_string(),
+            )
+            .await;
+        });
+        let resp = resp.unwrap();
+        assert_eq!(resp.status(), 502);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["status"], expected_status);
+    }
+
+    // 4. Interleaved MeterValues during in-flight SetChargingProfile -> telemetry + 200 OK.
+    let req_fut = http
+        .post(&url)
+        .bearer_auth(TEST_ADMIN_TOKEN)
+        .json(&valid_body)
+        .send();
+    let (resp, ()) = tokio::join!(req_fut, async {
+        let (msg_id, action, _) = recv_call(&mut stream).await;
+        assert_eq!(action, "SetChargingProfile");
+
+        let mv = serde_json::json!([2, "mv-interleaved", "MeterValues", {
+            "connectorId": 1,
+            "meterValue": [{
+                "timestamp": "2026-12-23T10:00:00Z",
+                "sampledValue": [
+                    {"measurand": "Power.Active.Import", "unit": "kW", "value": "3.68"}
+                ]
+            }]
+        }]);
+        send_text(&mut stream, &mv.to_string()).await;
+        let (mv_id, _) = call_result(&mut stream).await;
+        assert_eq!(mv_id, "mv-interleaved");
+
+        send_text(
+            &mut stream,
+            &serde_json::json!([3, msg_id, {"status": "Accepted"}]).to_string(),
+        )
+        .await;
+    });
+    assert_eq!(resp.unwrap().status(), 200);
+
+    let reading = timeout(Duration::from_secs(1), harness.influx_rx.recv())
+        .await
+        .expect("expected interleaved MeterValues reading")
+        .expect("influx channel open");
+    assert_eq!(reading.ow_id, "dev_AUTEL_EDGE");
+    assert!(reading.fields.iter().any(|(k, v)| k == "power_w"
+        && matches!(v, conduitd::parser::FieldValue::Float(w) if (*w - 3680.0).abs() < 0.01)));
+}
+
+#[tokio::test]
+async fn test_mr2_power_control_floor_409_strict_exact_and_ignore_floor_override() {
+    let http = reqwest::Client::new();
+
+    // 1. Power Control below V1.19.00 (while Charge Control >= V1.51.00) -> 409 + 0 frames.
+    {
+        let auth = std::sync::Arc::new(conduitd::auth::CompositeAuth::new("test-salt".into()));
+        let registry = IdentityRegistry::from_static(vec!["LOW_PCM".to_string()]);
+        let harness = spawn_harness(
+            auth,
+            registry,
+            Duration::from_secs(2),
+            listener::OcppListenerOptions::default(),
+        )
+        .await;
+
+        let mut stream = connect(harness.ocpp_addr).await;
+        assert_eq!(
+            handshake(&mut stream, "/ocpp1.6/LOW_PCM", Some("ocpp1.6"))
+                .await
+                .0,
+            101
+        );
+        wait_until_connected(&harness.sessions, "dev_LOW_PCM").await;
+
+        send_text(
+            &mut stream,
+            &serde_json::json!([2, "b-pcm", "BootNotification", {
+                "chargePointVendor": "Autel",
+                "firmwareVersion": "ChargeControl=V1.51.00|PowerControl=V1.18.99"
+            }])
+            .to_string(),
+        )
+        .await;
+        let _ = call_result(&mut stream).await;
+
+        let resp = http
+            .post(format!("{}/command/dev_LOW_PCM", harness.api_base))
+            .bearer_auth(TEST_ADMIN_TOKEN)
+            .json(&serde_json::json!({
+                "payload": { "capability": "set_amps", "args": { "amps": 16 } }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 409);
+        let j: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(j["charge_control"], "V1.51.00");
+        assert_eq!(j["power_control"], "V1.18.99");
+        assert_no_frame(&mut stream, Duration::from_millis(100)).await;
+    }
+
+    // 2. Exact floor (V1.51.00 / V1.19.00) under strict=true -> 200 OK.
+    {
+        let auth = std::sync::Arc::new(conduitd::auth::CompositeAuth::new("test-salt".into()));
+        let registry = IdentityRegistry::from_static(vec!["EXACT_FW".to_string()]);
+        let harness = spawn_harness(
+            auth,
+            registry,
+            Duration::from_secs(2),
+            listener::OcppListenerOptions {
+                idle_timeout_secs: 30,
+                firmware_probe: false,
+                firmware_floor_policy: conduitd::ocpp::autel::FirmwareFloorPolicy {
+                    strict: true,
+                    ignore_floor: false,
+                },
+            },
+        )
+        .await;
+
+        let mut stream = connect(harness.ocpp_addr).await;
+        assert_eq!(
+            handshake(&mut stream, "/ocpp1.6/EXACT_FW", Some("ocpp1.6"))
+                .await
+                .0,
+            101
+        );
+        wait_until_connected(&harness.sessions, "dev_EXACT_FW").await;
+
+        send_text(
+            &mut stream,
+            &serde_json::json!([2, "b-exact", "BootNotification", {
+                "firmwareVersion": "ChargeControl=V1.51.00|PowerControl=V1.19.00"
+            }])
+            .to_string(),
+        )
+        .await;
+        let _ = call_result(&mut stream).await;
+
+        let req_fut = http
+            .post(format!("{}/command/dev_EXACT_FW", harness.api_base))
+            .bearer_auth(TEST_ADMIN_TOKEN)
+            .json(&serde_json::json!({
+                "payload": { "capability": "set_amps", "args": { "amps": 16 } }
+            }))
+            .send();
+        let (resp, ()) = tokio::join!(req_fut, async {
+            let (msg_id, action, _) = recv_call(&mut stream).await;
+            assert_eq!(action, "SetChargingProfile");
+            send_text(
+                &mut stream,
+                &serde_json::json!([3, msg_id, {"status": "Accepted"}]).to_string(),
+            )
+            .await;
+        });
+        assert_eq!(resp.unwrap().status(), 200);
+    }
+
+    // 3. Confirmed below floor with ignore_floor=true operator override -> 200 OK.
+    {
+        let auth = std::sync::Arc::new(conduitd::auth::CompositeAuth::new("test-salt".into()));
+        let registry = IdentityRegistry::from_static(vec!["OVERRIDE_FW".to_string()]);
+        let harness = spawn_harness(
+            auth,
+            registry,
+            Duration::from_secs(2),
+            listener::OcppListenerOptions {
+                idle_timeout_secs: 30,
+                firmware_probe: false,
+                firmware_floor_policy: conduitd::ocpp::autel::FirmwareFloorPolicy {
+                    strict: false,
+                    ignore_floor: true,
+                },
+            },
+        )
+        .await;
+
+        let mut stream = connect(harness.ocpp_addr).await;
+        assert_eq!(
+            handshake(&mut stream, "/ocpp1.6/OVERRIDE_FW", Some("ocpp1.6"))
+                .await
+                .0,
+            101
+        );
+        wait_until_connected(&harness.sessions, "dev_OVERRIDE_FW").await;
+
+        send_text(
+            &mut stream,
+            &serde_json::json!([2, "b-ovr", "BootNotification", {
+                "firmwareVersion": "ChargeControl=V1.50.00|PowerControl=V1.18.00"
+            }])
+            .to_string(),
+        )
+        .await;
+        let _ = call_result(&mut stream).await;
+
+        let req_fut = http
+            .post(format!("{}/command/dev_OVERRIDE_FW", harness.api_base))
+            .bearer_auth(TEST_ADMIN_TOKEN)
+            .json(&serde_json::json!({
+                "payload": { "capability": "set_amps", "args": { "amps": 10 } }
+            }))
+            .send();
+        let (resp, ()) = tokio::join!(req_fut, async {
+            let (msg_id, action, _) = recv_call(&mut stream).await;
+            assert_eq!(action, "SetChargingProfile");
+            send_text(
+                &mut stream,
+                &serde_json::json!([3, msg_id, {"status": "Accepted"}]).to_string(),
+            )
+            .await;
+        });
+        assert_eq!(resp.unwrap().status(), 200);
+    }
+}
+
+#[tokio::test]
+async fn test_mr2_basic_auth_malformed_hash_nonhex_and_registry_json_sync() {
+    use base64::Engine;
+
+    let key_lower = "abcdef0123456789abcdef0123456789abcdef01";
+    let key_hash = sha256_hex_lower(key_lower);
+
+    // Parse backend GET /api/devices/authorized JSON containing canonical ocpp_auth_key_v1.
+    let reg_json = serde_json::json!({
+        "devices": [
+            {
+                "device_id": "dev_SYNC_OK",
+                "auth": "ocpp_auth_key_v1",
+                "token_hash": key_hash,
+                "adapter": "autel_maxicharger_ocpp16j"
+            },
+            {
+                "device_id": "dev_BAD_HASH",
+                "auth": "ocpp_auth_key_v1",
+                "token_hash": "not-a-valid-64-char-sha256-hex",
+                "adapter": "autel_maxicharger_ocpp16j"
+            }
+        ]
+    });
+    let entries = conduitd::auth::registry::parse_registry_json(&reg_json).unwrap();
+    let auth = std::sync::Arc::new(conduitd::auth::CompositeAuth::new("test-salt".into()));
+    auth.update_registry(entries);
+
+    let registry = IdentityRegistry::new(Some(auth.clone()), Vec::<String>::new());
+    let harness = spawn_harness(
+        auth,
+        registry,
+        Duration::from_secs(2),
+        listener::OcppListenerOptions::default(),
+    )
+    .await;
+
+    // Valid synced entry succeeds.
+    {
+        let mut s = connect(harness.ocpp_addr).await;
+        let hdr = basic_auth_header("SYNC_OK", key_lower);
+        let (code, proto, _) =
+            handshake_with_auth(&mut s, "/ocpp1.6/SYNC_OK", Some("ocpp1.6"), Some(&hdr)).await;
+        assert_eq!(code, 101);
+        assert_eq!(proto, "ocpp1.6");
+    }
+
+    // Failure cases -> 401 + WWW-Authenticate: Basic realm="OCPP".
+    let colonless = format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode("SYNC_OK")
+    );
+    let non_hex_40 = "z".repeat(40);
+    for (path, auth_hdr) in [
+        // Malformed stored token_hash fails closed (401).
+        (
+            "/ocpp1.6/BAD_HASH",
+            Some(basic_auth_header("BAD_HASH", key_lower)),
+        ),
+        // 40-char non-hex password rejected.
+        (
+            "/ocpp1.6/SYNC_OK",
+            Some(basic_auth_header("SYNC_OK", &non_hex_40)),
+        ),
+        // Empty password rejected.
+        ("/ocpp1.6/SYNC_OK", Some(basic_auth_header("SYNC_OK", ""))),
+        // Colon-less Basic header rejected.
+        ("/ocpp1.6/SYNC_OK", Some(colonless)),
+        // Non-Basic Authorization scheme rejected.
+        ("/ocpp1.6/SYNC_OK", Some(format!("Bearer {key_lower}"))),
+    ] {
+        let mut s = connect(harness.ocpp_addr).await;
+        let (code, _, www_auth) =
+            handshake_with_auth(&mut s, path, Some("ocpp1.6"), auth_hdr.as_deref()).await;
+        assert_eq!(code, 401, "expected 401 for path={path}");
+        assert_eq!(www_auth.as_deref(), Some("Basic realm=\"OCPP\""));
+    }
+
+    // Unknown identity returns 404 even when a Basic-Auth header is provided.
+    {
+        let mut s = connect(harness.ocpp_addr).await;
+        let hdr = basic_auth_header("UNKNOWN_CP", key_lower);
+        let (code, _, _) =
+            handshake_with_auth(&mut s, "/ocpp1.6/UNKNOWN_CP", Some("ocpp1.6"), Some(&hdr)).await;
+        assert_eq!(code, 404);
+    }
 }
