@@ -349,7 +349,9 @@ async fn handle_socket(mut socket: WebSocket, ow_id: String, state: OcppAppState
 
                 match msg {
                     Message::Text(text) => {
-                        if !handle_inbound_text(&mut socket, &mut session, &text, &state).await {
+                        if !handle_inbound_text(&mut socket, &mut session, conn_id, &text, &state)
+                            .await
+                        {
                             break;
                         }
                     }
@@ -391,6 +393,7 @@ async fn handle_socket(mut socket: WebSocket, ow_id: String, state: OcppAppState
 async fn handle_inbound_text(
     socket: &mut WebSocket,
     session: &mut Session,
+    conn_id: u64,
     text: &str,
     state: &OcppAppState,
 ) -> bool {
@@ -402,6 +405,17 @@ async fn handle_inbound_text(
             payload,
         })) => {
             let handled = handlers::handle_call(session, &action, &payload, now);
+            if action == "BootNotification" {
+                state
+                    .sessions
+                    .update_boot_metadata(
+                        &session.ow_id,
+                        conn_id,
+                        session.vendor.clone(),
+                        session.model.clone(),
+                    )
+                    .await;
+            }
             for reading in handled.readings {
                 if state.influx_tx.send(reading).await.is_err() {
                     tracing::warn!("OCPP InfluxDB writer closed; dropping telemetry");

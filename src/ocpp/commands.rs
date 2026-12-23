@@ -174,7 +174,18 @@ pub struct OcppOutboundRequest {
 #[derive(Clone)]
 pub struct OcppSessionHandle {
     pub connection_id: u64,
+    pub ow_id: String,
     pub tx: mpsc::Sender<OcppOutboundRequest>,
+    pub vendor: Option<String>,
+    pub model: Option<String>,
+}
+
+/// Non-PII snapshot of one active OCPP 1.6-J session for `/status` classification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OcppSessionSnapshot {
+    pub ow_id: String,
+    pub vendor: Option<String>,
+    pub model: Option<String>,
 }
 
 /// Shared registry of currently connected OCPP charge point sessions keyed by
@@ -218,12 +229,54 @@ impl OcppSessionRegistry {
     /// `connection_id` for guarded cleanup on disconnect.
     pub async fn register(&self, ow_id: String, tx: mpsc::Sender<OcppOutboundRequest>) -> u64 {
         let connection_id = self.next_conn_id.fetch_add(1, Ordering::Relaxed) + 1;
-        let handle = OcppSessionHandle { connection_id, tx };
-        self.sessions
-            .write()
-            .await
-            .insert(Self::session_key(&ow_id), handle);
+        let key = Self::session_key(&ow_id);
+        let handle = OcppSessionHandle {
+            connection_id,
+            ow_id,
+            tx,
+            vendor: None,
+            model: None,
+        };
+        self.sessions.write().await.insert(key, handle);
         connection_id
+    }
+
+    /// Update sanitized `BootNotification` vendor/model metadata for an active
+    /// OCPP session, guarded by `connection_id` so a stale socket cannot
+    /// overwrite a newer session's metadata.
+    pub async fn update_boot_metadata(
+        &self,
+        ow_id: &str,
+        connection_id: u64,
+        vendor: Option<String>,
+        model: Option<String>,
+    ) {
+        let key = Self::session_key(ow_id);
+        let mut map = self.sessions.write().await;
+        if let Some(handle) = map.get_mut(&key) {
+            if handle.connection_id == connection_id {
+                if vendor.is_some() {
+                    handle.vendor = vendor;
+                }
+                if model.is_some() {
+                    handle.model = model;
+                }
+            }
+        }
+    }
+
+    /// Snapshot all currently active OCPP sessions for `/status` classification.
+    pub async fn snapshot_sessions(&self) -> Vec<OcppSessionSnapshot> {
+        self.sessions
+            .read()
+            .await
+            .values()
+            .map(|h| OcppSessionSnapshot {
+                ow_id: h.ow_id.clone(),
+                vendor: h.vendor.clone(),
+                model: h.model.clone(),
+            })
+            .collect()
     }
 
     /// Remove `ow_id` **only if** the stored handle still matches `connection_id`.
@@ -914,14 +967,38 @@ mod tests {
         let c2 = reg.register("dev_SN1".into(), tx2).await;
         assert!(c2 > c1);
 
-        // Stale connection c1 unregistering MUST NOT evict c2.
+        // Stale connection c1 unregistering or updating metadata MUST NOT affect c2.
+        reg.update_boot_metadata(
+            "dev_SN1",
+            c1,
+            Some("StaleVendor".into()),
+            Some("StaleModel".into()),
+        )
+        .await;
         reg.unregister("dev_SN1", c1).await;
         let current = reg.get("dev_SN1").await.expect("c2 must still be active");
         assert_eq!(current.connection_id, c2);
+        assert_eq!(current.vendor, None);
+        assert_eq!(current.model, None);
+
+        // Current connection c2 metadata update is reflected in snapshot.
+        reg.update_boot_metadata(
+            "dev_SN1",
+            c2,
+            Some("Autel".into()),
+            Some("MaxiChargerAC".into()),
+        )
+        .await;
+        let snap = reg.snapshot_sessions().await;
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap[0].ow_id, "dev_SN1");
+        assert_eq!(snap[0].vendor.as_deref(), Some("Autel"));
+        assert_eq!(snap[0].model.as_deref(), Some("MaxiChargerAC"));
 
         // Current connection c2 unregistering removes the entry.
         reg.unregister("dev_SN1", c2).await;
         assert!(reg.get("dev_SN1").await.is_none());
+        assert!(reg.snapshot_sessions().await.is_empty());
 
         // Case-insensitive lookup and reconnect guard consistency.
         let (tx3, _rx3) = mpsc::channel(1);

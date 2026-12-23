@@ -1273,6 +1273,8 @@ async fn test_mr2_basic_auth_40hex_registry_and_static_enforcement() {
             auth: conduitd::ocpp::OCPP_AUTH_KEY_V1.to_string(),
             token_hash: None,
             adapter: Some(conduitd::ocpp::ADAPTER_ID.to_string()),
+            category: None,
+            model: None,
         },
     ]);
 

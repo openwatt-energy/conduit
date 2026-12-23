@@ -36,6 +36,43 @@ pub struct ParseError {
     pub error: String,
 }
 
+/// First authorized MQTT topic namespace observed on an authenticated session,
+/// used only as a fallback disambiguator when classifying connected devices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObservedTopicPrefix {
+    P1m5,
+    Bepr,
+    Dev,
+}
+
+impl ObservedTopicPrefix {
+    pub fn from_topic(topic: &str) -> Option<Self> {
+        let trimmed = topic.trim_start_matches('/');
+        if trimmed.starts_with("P1M5/") {
+            Some(Self::P1m5)
+        } else if trimmed
+            .as_bytes()
+            .get(..5)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"BEPR/"))
+        {
+            Some(Self::Bepr)
+        } else if trimmed.starts_with("DEV/") {
+            Some(Self::Dev)
+        } else {
+            None
+        }
+    }
+}
+
+/// Transport-level non-PII metadata for one currently connected authenticated
+/// MQTT client session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveMqttSession {
+    pub connection_id: u64,
+    pub mqtt_client_id: String,
+    pub observed_topic_prefix: Option<ObservedTopicPrefix>,
+}
+
 #[derive(Clone)]
 pub struct ServerStats {
     pub connections: Arc<std::sync::atomic::AtomicUsize>,
@@ -45,6 +82,10 @@ pub struct ServerStats {
     pub lan_telemetry_total: Arc<std::sync::atomic::AtomicUsize>,
     pub recent_auth_failures: Arc<Mutex<Vec<AuthFailure>>>,
     pub recent_parse_errors: Arc<Mutex<Vec<ParseError>>>,
+    /// Active authenticated MQTT sessions keyed by authenticated `device_id`,
+    /// deduplicated and guarded by a monotonic `connection_id`.
+    pub active_mqtt_clients: Arc<Mutex<HashMap<String, ActiveMqttSession>>>,
+    next_mqtt_conn_id: Arc<std::sync::atomic::AtomicU64>,
     /// Global dedup of ACL denials, keyed by `device|topic` with last-seen
     /// timestamp. Prevents reconnection from re-spamming the same denial.
     pub denied_seen: Arc<Mutex<HashMap<String, std::time::Instant>>>,
@@ -76,6 +117,8 @@ impl ServerStats {
             lan_telemetry_total: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             recent_auth_failures: Arc::new(Mutex::new(Vec::new())),
             recent_parse_errors: Arc::new(Mutex::new(Vec::new())),
+            active_mqtt_clients: Arc::new(Mutex::new(HashMap::new())),
+            next_mqtt_conn_id: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             denied_seen: Arc::new(Mutex::new(HashMap::new())),
             firmware: Arc::new(Mutex::new(HashMap::new())),
             lan_discovered: Arc::new(Mutex::new(BoundedTtlCache::new(
@@ -92,6 +135,79 @@ impl ServerStats {
                 LAN_SUBDEVICE_TTL,
             ))),
         }
+    }
+
+    /// Register an authenticated MQTT session after `CONNACK(Accepted)` is sent.
+    ///
+    /// Returns a monotonic `connection_id` so reconnect overlap deduplicates by
+    /// `device_id` and stale socket teardown can never evict the newer session.
+    pub fn register_mqtt_session(&self, device_id: &str, mqtt_client_id: &str) -> u64 {
+        let connection_id = self
+            .next_mqtt_conn_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        let sanitized_client_id: String = mqtt_client_id
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(MAX_METADATA_LEN)
+            .collect();
+        let mut clients = self
+            .active_mqtt_clients
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        clients.insert(
+            device_id.to_string(),
+            ActiveMqttSession {
+                connection_id,
+                mqtt_client_id: sanitized_client_id,
+                observed_topic_prefix: None,
+            },
+        );
+        connection_id
+    }
+
+    /// Record the first authorized MQTT topic prefix observed for `(device_id, connection_id)`.
+    pub fn record_mqtt_topic_prefix(
+        &self,
+        device_id: &str,
+        connection_id: u64,
+        prefix: ObservedTopicPrefix,
+    ) {
+        let mut clients = self
+            .active_mqtt_clients
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(session) = clients.get_mut(device_id) {
+            if session.connection_id == connection_id && session.observed_topic_prefix.is_none() {
+                session.observed_topic_prefix = Some(prefix);
+            }
+        }
+    }
+
+    /// Unregister an authenticated MQTT session only if its `connection_id` still matches.
+    pub fn unregister_mqtt_session(&self, device_id: &str, connection_id: u64) {
+        let mut clients = self
+            .active_mqtt_clients
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if clients
+            .get(device_id)
+            .is_some_and(|s| s.connection_id == connection_id)
+        {
+            clients.remove(device_id);
+        }
+    }
+
+    /// Snapshot all currently active authenticated MQTT sessions.
+    pub fn snapshot_active_mqtt_sessions(&self) -> Vec<(String, ActiveMqttSession)> {
+        let clients = self
+            .active_mqtt_clients
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        clients
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
     }
 
     pub fn record_lan_discovered(
@@ -337,6 +453,19 @@ pub async fn serve_tcp_listener(
     }
 }
 
+struct MqttSessionGuard {
+    stats: ServerStats,
+    device_id: String,
+    connection_id: u64,
+}
+
+impl Drop for MqttSessionGuard {
+    fn drop(&mut self) {
+        self.stats
+            .unregister_mqtt_session(&self.device_id, self.connection_id);
+    }
+}
+
 async fn handle_connection(
     mut stream: TcpStream,
     auth: Arc<dyn crate::auth::AuthProvider>,
@@ -372,7 +501,16 @@ async fn handle_connection(
         }
     };
 
-    let _ = send_connack(&mut stream, ConnAckCode::Accepted).await;
+    send_connack(&mut stream, ConnAckCode::Accepted)
+        .await
+        .map_err(|e| format!("CONNACK: {e}"))?;
+    let mqtt_conn_id = stats.register_mqtt_session(&device_id, &connect.client_id);
+    let _session_guard = MqttSessionGuard {
+        stats: stats.clone(),
+        device_id: device_id.clone(),
+        connection_id: mqtt_conn_id,
+    };
+    let mut topic_prefix_recorded = false;
     info!("device {device_id} connected");
 
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<Packet>();
@@ -420,6 +558,13 @@ async fn handle_connection(
                         warn!("ACL denied PUBLISH from {device_id} to {}", publish.topic);
                     }
                     continue;
+                }
+
+                if !topic_prefix_recorded {
+                    if let Some(prefix) = ObservedTopicPrefix::from_topic(&publish.topic) {
+                        stats.record_mqtt_topic_prefix(&device_id, mqtt_conn_id, prefix);
+                        topic_prefix_recorded = true;
+                    }
                 }
 
                 if crate::devices::is_device_topic(&publish.topic) {
@@ -998,5 +1143,80 @@ mod tests {
         assert_eq!(errors.len(), 1);
         assert_eq!(errors[0].device_id, "P1POISON");
         assert_eq!(errors[0].error, "JSON: EOF");
+    }
+
+    #[test]
+    fn test_mqtt_session_lifecycle_reconnect_guard_and_topic_prefix() {
+        let stats = ServerStats::new();
+        assert!(stats.snapshot_active_mqtt_sessions().is_empty());
+
+        let c1 = stats.register_mqtt_session("dev_plug01", "shellyplugsg3-aabbcc");
+        let c2 = stats.register_mqtt_session("dev_plug01", "shellyplugsg3-aabbcc");
+        assert!(c2 > c1);
+        // Deduplicated by device_id
+        assert_eq!(stats.snapshot_active_mqtt_sessions().len(), 1);
+
+        // Stale c1 cannot update topic prefix or evict c2
+        stats.record_mqtt_topic_prefix("dev_plug01", c1, ObservedTopicPrefix::P1m5);
+        stats.unregister_mqtt_session("dev_plug01", c1);
+        let snap = stats.snapshot_active_mqtt_sessions();
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap[0].1.connection_id, c2);
+        assert_eq!(snap[0].1.observed_topic_prefix, None);
+
+        // Current c2 records first topic prefix and does not overwrite on second call
+        stats.record_mqtt_topic_prefix("dev_plug01", c2, ObservedTopicPrefix::Dev);
+        stats.record_mqtt_topic_prefix("dev_plug01", c2, ObservedTopicPrefix::Bepr);
+        let snap = stats.snapshot_active_mqtt_sessions();
+        assert_eq!(
+            snap[0].1.observed_topic_prefix,
+            Some(ObservedTopicPrefix::Dev)
+        );
+
+        // Unregistering current c2 clears the session
+        stats.unregister_mqtt_session("dev_plug01", c2);
+        assert!(stats.snapshot_active_mqtt_sessions().is_empty());
+
+        // ObservedTopicPrefix::from_topic parsing
+        assert_eq!(
+            ObservedTopicPrefix::from_topic("P1M5/P1855EA8/data/readings"),
+            Some(ObservedTopicPrefix::P1m5)
+        );
+        assert_eq!(
+            ObservedTopicPrefix::from_topic("/BEPR/3030f9fd9234/data"),
+            Some(ObservedTopicPrefix::Bepr)
+        );
+        assert_eq!(
+            ObservedTopicPrefix::from_topic("bepr/3030f9fd9234/data"),
+            Some(ObservedTopicPrefix::Bepr)
+        );
+        assert_eq!(
+            ObservedTopicPrefix::from_topic("DEV/plug01/status/switch:0"),
+            Some(ObservedTopicPrefix::Dev)
+        );
+        assert_eq!(ObservedTopicPrefix::from_topic("other/topic"), None);
+    }
+
+    #[test]
+    fn test_mqtt_session_client_id_truncation_and_poison_recovery() {
+        let stats = ServerStats::new();
+        let noisy_cid = format!("shelly\r\n\t{}", "é".repeat(200));
+        let cid_conn = stats.register_mqtt_session("dev_utf8", &noisy_cid);
+        let snap = stats.snapshot_active_mqtt_sessions();
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap[0].1.mqtt_client_id.chars().count(), MAX_METADATA_LEN);
+        assert!(!snap[0].1.mqtt_client_id.chars().any(char::is_control));
+
+        // Poison mutex and verify recovery
+        let map_arc = stats.active_mqtt_clients.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = map_arc.lock().unwrap();
+            panic!("intentional poison");
+        })
+        .join();
+
+        assert_eq!(stats.snapshot_active_mqtt_sessions().len(), 1);
+        stats.unregister_mqtt_session("dev_utf8", cid_conn);
+        assert!(stats.snapshot_active_mqtt_sessions().is_empty());
     }
 }

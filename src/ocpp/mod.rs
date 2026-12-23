@@ -499,6 +499,8 @@ mod tests {
                 auth: OCPP_AUTH_KEY_V1.to_string(),
                 token_hash: None,
                 adapter: Some(ADAPTER_ID.to_string()),
+                category: None,
+                model: None,
             },
             crate::auth::registry::DeviceEntry::token_v1(
                 "dev_other_01",
@@ -571,6 +573,8 @@ mod tests {
                 auth: OCPP_AUTH_KEY_V1.to_string(),
                 token_hash: None,
                 adapter: Some(ADAPTER_ID.to_string()),
+                category: None,
+                model: None,
             },
         ]);
 

@@ -559,6 +559,8 @@ mod tests {
                 auth: "token_v1".into(),
                 token_hash: None,
                 adapter: Some("shelly_gen2_mqtt".into()),
+                category: None,
+                model: None,
             },
             registry::DeviceEntry::token_v1("dev_badhash", "not-a-valid-sha256-hex", None),
             registry::DeviceEntry::token_v1("P1855EA8", hash_lower.clone(), None),

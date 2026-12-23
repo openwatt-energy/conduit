@@ -66,6 +66,34 @@ body{padding:1.25rem;max-width:1120px;margin:0 auto}
 .fw-bar .fw-fill{height:100%;background:var(--primary);border-radius:3px}
 .fw-row .fw-count{flex:0 0 auto;min-width:32px;text-align:right;color:var(--muted);font-variant-numeric:tabular-nums}
 .fw-empty{font-size:.7rem;color:var(--muted)}
+.devices-tree-panel{background:var(--card);border:1px solid var(--border);border-radius:var(--radius);padding:.65rem .75rem;margin-bottom:.75rem}
+.dt-header{display:flex;align-items:center;justify-content:space-between;gap:.5rem;margin-bottom:.5rem;flex-wrap:wrap}
+.dt-header-left{display:flex;align-items:center;gap:.5rem}
+.dt-title{font-size:.6rem;color:var(--muted);text-transform:uppercase;letter-spacing:.08em;font-weight:600}
+.dt-badge{font-size:.66rem;font-weight:600;padding:.1rem .45rem;border-radius:999px;background:hsl(240 3.7% 12%);color:var(--green);border:1px solid rgba(74,222,128,.3);font-variant-numeric:tabular-nums}
+.dt-badge.empty{color:var(--muted);border-color:hsl(240 5% 28%)}
+.dt-toggle-all{background:transparent;color:var(--muted);border:1px solid hsl(240 5% 28%);border-radius:calc(var(--radius) * .5);padding:.18rem .5rem;font-size:.65rem;font-weight:500;font-family:inherit;cursor:pointer;transition:all .15s}
+.dt-toggle-all:hover{color:var(--fg);border-color:var(--primary)}
+.dt-cat{border-top:1px solid hsl(240 3.7% 12%)}
+.dt-cat:first-of-type{border-top:none}
+.dt-cat-summary{display:flex;align-items:center;gap:.5rem;padding:.34rem .15rem;cursor:pointer;list-style:none;font-size:.76rem;user-select:none}
+.dt-cat-summary::-webkit-details-marker{display:none}
+.dt-cat-summary::marker{display:none;content:''}
+.dt-cat-summary:hover{color:var(--primary)}
+.dt-chevron{display:inline-block;width:.85rem;text-align:center;color:var(--muted);font-size:.7rem;transition:transform .12s ease;flex-shrink:0}
+.dt-cat[open]>.dt-cat-summary .dt-chevron{transform:rotate(90deg);color:var(--primary)}
+.dt-cat-label{flex:0 0 130px;font-weight:600;color:var(--fg)}
+.dt-cat.dt-cat-empty .dt-cat-label,.dt-cat.dt-cat-empty .dt-count{color:var(--muted);font-weight:500}
+.dt-bar{flex:1;height:6px;background:hsl(240 3.7% 12%);border-radius:3px;overflow:hidden;min-width:60px}
+.dt-fill{display:block;height:100%;background:var(--primary);border-radius:3px}
+.dt-fill.dt-fill-child{background:var(--blue)}
+.dt-count{flex:0 0 auto;min-width:34px;text-align:right;font-weight:600;color:var(--fg);font-variant-numeric:tabular-nums;font-size:.74rem}
+.dt-children{margin:.05rem 0 .35rem .55rem;padding-left:.8rem;border-left:1px solid hsl(240 5% 28%)}
+.dt-child-row{position:relative;display:flex;align-items:center;gap:.5rem;padding:.18rem .15rem;font-size:.71rem}
+.dt-child-row::before{content:'';position:absolute;left:-.8rem;top:50%;width:.55rem;height:1px;background:hsl(240 5% 28%)}
+.dt-child-label{flex:0 0 140px;color:var(--fg);font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dt-child-row .dt-count{font-weight:500;color:var(--muted);font-size:.7rem}
+.dt-empty{padding:.18rem .15rem;font-size:.69rem;color:var(--muted);font-style:italic}
 </style>
 </head>
 <body>
@@ -142,6 +170,7 @@ body{padding:1.25rem;max-width:1120px;margin:0 auto}
 <div id="panel-prod">
   <div class="panel-title">Production — openwatt bucket</div>
   <div class="grid" id="grid-prod"></div>
+  <div class="devices-tree-panel hidden" id="devices-tree-prod"></div>
   <div class="firmware-panel" id="firmware-prod"></div>
   <div class="failures hidden" id="failures-prod">
     <div class="label" style="margin-bottom:.4rem">Recent Auth Failures</div>
@@ -152,6 +181,7 @@ body{padding:1.25rem;max-width:1120px;margin:0 auto}
 <div id="panel-test" class="hidden">
   <div class="panel-title">Test — openwatt_test bucket</div>
   <div class="grid" id="grid-test"></div>
+  <div class="devices-tree-panel hidden" id="devices-tree-test"></div>
   <div class="firmware-panel" id="firmware-test"></div>
   <div class="failures hidden" id="failures-test">
     <div class="label" style="margin-bottom:.4rem">Recent Auth Failures</div>
@@ -196,6 +226,7 @@ var fwPollTimer=null;
 var activeFwXhr=null;
 var prev={prod:{count:0},test:{count:0}};
 var lines={prod:[],test:[]};
+var treeOpenState={prod:{},test:{}};
 
 var httpWarningEl=document.getElementById("http-warning");
 var queryWarningEl=document.getElementById("query-token-warning");
@@ -282,6 +313,15 @@ function clearFirmwarePanel(inst){
   if(el)el.replaceChildren();
 }
 
+function clearDevicesTreePanel(inst){
+  treeOpenState[inst]={};
+  var el=document.getElementById("devices-tree-"+inst);
+  if(el){
+    el.replaceChildren();
+    el.classList.add("hidden");
+  }
+}
+
 function resetPanel(inst){
   prev[inst]={count:0};
   lines[inst]=[];
@@ -296,6 +336,7 @@ function resetPanel(inst){
       valEl.textContent="--";
     }
   }
+  clearDevicesTreePanel(inst);
   clearFirmwarePanel(inst);
   var tbl=document.getElementById("failures-table-"+inst);
   var box=document.getElementById("failures-"+inst);
@@ -370,6 +411,171 @@ function updateAuthUI(inst){
     authStatusEl.classList.add("hidden");
     signinFormEl.classList.remove("hidden");
   }
+}
+
+function renderDevicesTree(inst,categories,totalConnected){
+  var el=document.getElementById("devices-tree-"+inst);
+  if(!el)return;
+  if(!Array.isArray(categories)){
+    el.replaceChildren();
+    el.classList.add("hidden");
+    return;
+  }
+  el.classList.remove("hidden");
+
+  var total=Math.max(0,Number(totalConnected)||0);
+  var stateMap=treeOpenState[inst];
+  var detailsList=[];
+
+  var frag=document.createDocumentFragment();
+
+  var header=document.createElement("div");
+  header.className="dt-header";
+  var headerLeft=document.createElement("div");
+  headerLeft.className="dt-header-left";
+  var title=document.createElement("span");
+  title.className="dt-title";
+  title.textContent="Connected Devices by Type";
+  var badge=document.createElement("span");
+  badge.className="dt-badge"+(total===0?" empty":"");
+  badge.textContent=fmt(total)+" online";
+  headerLeft.appendChild(title);
+  headerLeft.appendChild(badge);
+
+  var toggleAllBtn=document.createElement("button");
+  toggleAllBtn.type="button";
+  toggleAllBtn.className="dt-toggle-all";
+  header.appendChild(headerLeft);
+  header.appendChild(toggleAllBtn);
+  frag.appendChild(header);
+
+  function syncToggleAllLabel(){
+    var allOpen=detailsList.length>0;
+    for(var j=0;j<detailsList.length;j++){
+      if(!detailsList[j].el.open){
+        allOpen=false;
+        break;
+      }
+    }
+    toggleAllBtn.textContent=allOpen?"Collapse all":"Expand all";
+  }
+
+  for(var i=0;i<categories.length;i++){
+    var cat=categories[i]||{};
+    var catId=cat.id!=null?String(cat.id):"cat_"+i;
+    var catLabel=cat.label!=null?String(cat.label):catId;
+    var catCount=Math.max(0,Number(cat.count)||0);
+    var children=Array.isArray(cat.children)?cat.children:[];
+
+    if(!Object.prototype.hasOwnProperty.call(stateMap,catId)){
+      stateMap[catId]=catCount>0;
+    }
+    var isOpen=!!stateMap[catId];
+
+    var details=document.createElement("details");
+    details.className="dt-cat"+(catCount===0?" dt-cat-empty":"");
+    details.open=isOpen;
+
+    var summary=document.createElement("summary");
+    summary.className="dt-cat-summary";
+
+    var chev=document.createElement("span");
+    chev.className="dt-chevron";
+    chev.setAttribute("aria-hidden","true");
+    chev.textContent="\u25B8";
+
+    var lbl=document.createElement("span");
+    lbl.className="dt-cat-label";
+    lbl.textContent=catLabel;
+
+    var bar=document.createElement("span");
+    bar.className="dt-bar";
+    var fill=document.createElement("span");
+    fill.className="dt-fill";
+    var pct=total>0?Math.min(100,Math.max(0,Math.round((catCount/total)*100))):0;
+    fill.style.width=pct+"%";
+    bar.appendChild(fill);
+
+    var cnt=document.createElement("span");
+    cnt.className="dt-count";
+    cnt.textContent=fmt(catCount);
+
+    summary.appendChild(chev);
+    summary.appendChild(lbl);
+    summary.appendChild(bar);
+    summary.appendChild(cnt);
+    details.appendChild(summary);
+
+    var childWrap=document.createElement("div");
+    childWrap.className="dt-children";
+    if(children.length===0){
+      var emptyEl=document.createElement("div");
+      emptyEl.className="dt-empty";
+      emptyEl.textContent="None connected";
+      childWrap.appendChild(emptyEl);
+    }else{
+      for(var c=0;c<children.length;c++){
+        var ch=children[c]||{};
+        var chLabel=ch.label!=null?String(ch.label):"";
+        var chCount=Math.max(0,Number(ch.count)||0);
+        var chPct=catCount>0?Math.min(100,Math.max(0,Math.round((chCount/catCount)*100))):0;
+
+        var row=document.createElement("div");
+        row.className="dt-child-row";
+
+        var chLbl=document.createElement("span");
+        chLbl.className="dt-child-label";
+        chLbl.textContent=chLabel;
+
+        var chBar=document.createElement("span");
+        chBar.className="dt-bar";
+        var chFill=document.createElement("span");
+        chFill.className="dt-fill dt-fill-child";
+        chFill.style.width=chPct+"%";
+        chBar.appendChild(chFill);
+
+        var chCnt=document.createElement("span");
+        chCnt.className="dt-count";
+        chCnt.textContent=fmt(chCount);
+
+        row.appendChild(chLbl);
+        row.appendChild(chBar);
+        row.appendChild(chCnt);
+        childWrap.appendChild(row);
+      }
+    }
+    details.appendChild(childWrap);
+
+    (function(det,id){
+      det.addEventListener("toggle",function(){
+        if(!det.isConnected)return;
+        stateMap[id]=det.open;
+        syncToggleAllLabel();
+      });
+    })(details,catId);
+
+    detailsList.push({el:details,id:catId});
+    frag.appendChild(details);
+  }
+
+  toggleAllBtn.addEventListener("click",function(){
+    var allOpen=detailsList.length>0;
+    for(var j=0;j<detailsList.length;j++){
+      if(!detailsList[j].el.open){
+        allOpen=false;
+        break;
+      }
+    }
+    var targetOpen=!allOpen;
+    for(var k=0;k<detailsList.length;k++){
+      detailsList[k].el.open=targetOpen;
+      stateMap[detailsList[k].id]=targetOpen;
+    }
+    syncToggleAllLabel();
+  });
+
+  syncToggleAllLabel();
+  el.replaceChildren(frag);
 }
 
 function renderFailures(inst,failures){
@@ -525,6 +731,7 @@ function pollFirmware(inst){
     if(x.status===401){
       removeToken(inst);
       stopPolling();
+      clearDevicesTreePanel(inst);
       clearFirmwarePanel(inst);
       if(inst==="prod")setLiveStatus(null);
       logLine(inst,"err","401 Unauthorized");
@@ -535,6 +742,7 @@ function pollFirmware(inst){
     }
     if(x.status===403){
       stopPolling();
+      clearDevicesTreePanel(inst);
       clearFirmwarePanel(inst);
       logLine(inst,"err","403 Forbidden");
       showAuthError("Access forbidden (HTTP 403).");
@@ -581,6 +789,7 @@ function poll(inst){
     if(x.status===401){
       removeToken(inst);
       stopPolling();
+      clearDevicesTreePanel(inst);
       clearFirmwarePanel(inst);
       if(inst==="prod")setLiveStatus(null);
       logLine(inst,"err","401 Unauthorized");
@@ -591,6 +800,7 @@ function poll(inst){
     }
     if(x.status===403){
       stopPolling();
+      clearDevicesTreePanel(inst);
       clearFirmwarePanel(inst);
       logLine(inst,"err","403 Forbidden");
       showAuthError("Access forbidden (HTTP 403).");
@@ -627,6 +837,7 @@ function poll(inst){
       logLine(inst,"ok","+"+delta+" msgs  conn="+conn+"  flushed="+flushed+"  failed="+failed);
     }
     prev[inst]={count:msgs};
+    renderDevicesTree(inst,d.connected_by_type,conn);
     renderFailures(inst,d.recent_auth_failures);
   };
   x.onerror=function(){
