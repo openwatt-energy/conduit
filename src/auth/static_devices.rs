@@ -114,6 +114,16 @@ impl AuthProvider for StaticDeviceAuth {
     async fn authenticate(&self, connect: &Connect) -> Result<String, AuthError> {
         let username = connect.username.clone().unwrap_or_default();
 
+        // `dev_*` entries in `extra_users` are reserved for OCPP / controllable
+        // devices and must never authenticate on the MQTT lane via StaticDeviceAuth.
+        if username
+            .as_bytes()
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"dev_"))
+        {
+            return Err(AuthError::InvalidCredentials);
+        }
+
         if let Some(expected_pw) = self.passwords.get(&username) {
             if let Some(provided_pw) = connect.password.as_deref() {
                 if constant_time_eq(provided_pw, expected_pw.as_bytes()) {

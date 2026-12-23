@@ -33,6 +33,12 @@ use std::time::Instant;
 use tokio::sync::mpsc;
 use tokio::time::Duration;
 
+/// Maximum inbound WebSocket message and frame size (64 KiB).
+/// OCPP 1.6-J JSON frames are typically a few hundred bytes; capping explicitly
+/// prevents oversized untrusted frames from allocating up to tungstenite's
+/// 64 MiB default per connection.
+const MAX_WS_MESSAGE_BYTES: usize = 64 * 1024;
+
 /// Runtime options for the OCPP WebSocket listener.
 #[derive(Clone, Debug)]
 pub struct OcppListenerOptions {
@@ -181,14 +187,15 @@ async fn ocpp_ws_impl(
         return not_found_response();
     };
 
-    // 2. Authorize identity existence.
-    let Some(auth_req) = state.registry.resolve_auth(&identity) else {
+    // 2. Authorize identity existence and resolve canonical ow_id.
+    let Some((ow_id, auth_req)) = state.registry.resolve_identity(&identity) else {
         tracing::debug!(identity = %identity, "rejecting unknown OCPP charge point identity");
         return not_found_response();
     };
 
     // 3. Cross-identity username check: if both path identity and Basic-Auth
-    //    username are present, they must match (case-insensitively).
+    //    username are present, they must match (case-insensitively, consistent
+    //    with IdentityRegistry).
     if from_path {
         if let Some((ref basic_user, _)) = basic_creds {
             if !basic_user.eq_ignore_ascii_case(&identity) {
@@ -208,11 +215,14 @@ async fn ocpp_ws_impl(
         return unauthorized_response();
     }
 
-    // 5. Subprotocol negotiation (unchanged from MR1).
-    let ow_id = crate::ocpp::ow_id_from_identity(&identity);
+    // 5. Subprotocol negotiation (unchanged from MR1) with explicit 64 KiB WS cap.
     let negotiates_ocpp = offered_subprotocols(headers)
         .iter()
         .any(|p| p.eq_ignore_ascii_case(OCPP_SUBPROTOCOL));
+
+    let ws = ws
+        .max_message_size(MAX_WS_MESSAGE_BYTES)
+        .max_frame_size(MAX_WS_MESSAGE_BYTES);
 
     let state = state.clone();
     if negotiates_ocpp {

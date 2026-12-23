@@ -160,39 +160,54 @@ impl OcppSessionRegistry {
         self.command_timeout
     }
 
+    fn session_key(ow_id: &str) -> String {
+        ow_id.to_ascii_lowercase()
+    }
+
     /// Register a newly negotiated OCPP session. Returns its monotonic
     /// `connection_id` for guarded cleanup on disconnect.
     pub async fn register(&self, ow_id: String, tx: mpsc::Sender<OcppOutboundRequest>) -> u64 {
         let connection_id = self.next_conn_id.fetch_add(1, Ordering::Relaxed) + 1;
         let handle = OcppSessionHandle { connection_id, tx };
-        self.sessions.write().await.insert(ow_id, handle);
+        self.sessions
+            .write()
+            .await
+            .insert(Self::session_key(&ow_id), handle);
         connection_id
     }
 
     /// Remove `ow_id` **only if** the stored handle still matches `connection_id`.
     pub async fn unregister(&self, ow_id: &str, connection_id: u64) {
+        let key = Self::session_key(ow_id);
         let mut map = self.sessions.write().await;
         if map
-            .get(ow_id)
+            .get(&key)
             .is_some_and(|h| h.connection_id == connection_id)
         {
-            map.remove(ow_id);
+            map.remove(&key);
         }
     }
 
     pub async fn get(&self, ow_id: &str) -> Option<OcppSessionHandle> {
-        self.sessions.read().await.get(ow_id).cloned()
+        self.sessions
+            .read()
+            .await
+            .get(&Self::session_key(ow_id))
+            .cloned()
     }
 
     pub async fn is_connected(&self, ow_id: &str) -> bool {
-        self.sessions.read().await.contains_key(ow_id)
+        self.sessions
+            .read()
+            .await
+            .contains_key(&Self::session_key(ow_id))
     }
 
     /// Returns `true` when `device_id` (`dev_<identity>`) is a known OCPP charge
     /// point (either via backend registry sync or static OCPP identities).
     pub fn is_known_ocpp_device(&self, device_id: &str, auth: &CompositeAuth) -> bool {
         if auth.registry().iter().any(|e| {
-            e.dongle == device_id
+            e.dongle.eq_ignore_ascii_case(device_id)
                 && (e.adapter.as_deref() == Some(ADAPTER_ID) || e.auth == OCPP_AUTH_KEY_V1)
         }) {
             return true;
@@ -473,5 +488,17 @@ mod tests {
         // Current connection c2 unregistering removes the entry.
         reg.unregister("dev_SN1", c2).await;
         assert!(reg.get("dev_SN1").await.is_none());
+
+        // Case-insensitive lookup and reconnect guard consistency.
+        let (tx3, _rx3) = mpsc::channel(1);
+        let c3 = reg.register("dev_registered_01".into(), tx3).await;
+        assert!(reg.is_connected("dev_registered_01").await);
+        assert!(reg.is_connected("dev_REGISTERED_01").await);
+        assert_eq!(
+            reg.get("dev_REGISTERED_01").await.unwrap().connection_id,
+            c3
+        );
+        reg.unregister("dev_REGISTERED_01", c3).await;
+        assert!(!reg.is_connected("dev_registered_01").await);
     }
 }

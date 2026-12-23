@@ -1917,3 +1917,155 @@ async fn test_mr2_basic_auth_malformed_hash_nonhex_and_registry_json_sync() {
         assert_eq!(code, 404);
     }
 }
+
+#[tokio::test]
+async fn test_mr2_security_rework_case_insensitive_auth_and_ws_frame_cap() {
+    let key_lower = "0123456789abcdef0123456789abcdef01234567";
+    let key_wrong = "ffffffffffffffffffffffffffffffffffffffff";
+    let key_hash = sha256_hex_lower(key_lower);
+
+    let static_devices = conduitd::auth::static_devices::StaticDeviceAuth::from_json_str(&format!(
+        r#"{{
+            "extra_users": {{
+                "dev_bad": "not-40-hex",
+                "dev_bad_only": "still-not-40-hex",
+                "dev_GOOD": "{key_lower}"
+            }}
+        }}"#
+    ))
+    .unwrap();
+
+    let auth = std::sync::Arc::new(conduitd::auth::CompositeAuth::with_static_devices(
+        "test-salt".into(),
+        static_devices,
+    ));
+    auth.update_registry(vec![
+        conduitd::auth::registry::DeviceEntry::ocpp_auth_key_v1(
+            "dev_registered_01",
+            key_hash,
+            Some(conduitd::ocpp::ADAPTER_ID.to_string()),
+        ),
+    ]);
+
+    // Bare CONDUIT_OCPP_IDENTITIES entries coexisting with backend registry and StaticDeviceAuth.
+    let registry = IdentityRegistry::new(
+        Some(auth.clone()),
+        vec![
+            "registered_01".to_string(),
+            "bad".to_string(),
+            "GOOD".to_string(),
+        ],
+    );
+    let harness = spawn_harness(
+        auth,
+        registry,
+        Duration::from_secs(2),
+        listener::OcppListenerOptions::default(),
+    )
+    .await;
+
+    // 1. Altered-case path /ocpp1.6/REGISTERED_01 against lowercase backend registry
+    //    `dev_registered_01` + bare `CONDUIT_OCPP_IDENTITIES=registered_01` MUST NOT
+    //    downgrade to keyless None: 401 without key / wrong key, 101 with valid key.
+    for auth_hdr in [
+        None,
+        Some(basic_auth_header("REGISTERED_01", key_wrong)),
+        Some(basic_auth_header("registered_01", key_wrong)),
+        Some(basic_auth_header("OTHER_CHARGER", key_lower)),
+    ] {
+        let mut s = connect(harness.ocpp_addr).await;
+        let (code, _, www_auth) = handshake_with_auth(
+            &mut s,
+            "/ocpp1.6/REGISTERED_01",
+            Some("ocpp1.6"),
+            auth_hdr.as_deref(),
+        )
+        .await;
+        assert_eq!(code, 401, "altered-case registry path must reject unauth");
+        assert_eq!(www_auth.as_deref(), Some("Basic realm=\"OCPP\""));
+    }
+
+    // Valid key on altered-case path succeeds (101) AND registers under canonical `dev_registered_01`
+    // so POST /command/dev_registered_01 routes cleanly!
+    {
+        let mut s = connect(harness.ocpp_addr).await;
+        let hdr = basic_auth_header("REGISTERED_01", key_lower);
+        let (code, proto, _) = handshake_with_auth(
+            &mut s,
+            "/ocpp1.6/REGISTERED_01",
+            Some("ocpp1.6"),
+            Some(&hdr),
+        )
+        .await;
+        assert_eq!(code, 101);
+        assert_eq!(proto, "ocpp1.6");
+        wait_until_connected(&harness.sessions, "dev_registered_01").await;
+
+        let http = reqwest::Client::new();
+        let req_fut = http
+            .post(format!("{}/command/dev_registered_01", harness.api_base))
+            .bearer_auth(TEST_ADMIN_TOKEN)
+            .json(&serde_json::json!({
+                "payload": { "capability": "set_amps", "args": { "amps": 16 } }
+            }))
+            .send();
+        let (resp, ()) = tokio::join!(req_fut, async {
+            let (msg_id, action, _) = recv_call(&mut s).await;
+            assert_eq!(action, "SetChargingProfile");
+            send_text(
+                &mut s,
+                &serde_json::json!([3, msg_id, {"status": "Accepted"}]).to_string(),
+            )
+            .await;
+        });
+        let resp = resp.unwrap();
+        assert_eq!(resp.status(), 200);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["resolved_device_id"], "dev_registered_01");
+
+        // Oversized WebSocket frame (> 64 KiB cap) closes the connection cleanly.
+        let oversized = "x".repeat(70 * 1024);
+        send_text(&mut s, &oversized).await;
+        match recv_frame(&mut s).await {
+            None => {}           // clean EOF after server drops oversized frame
+            Some((0x8, _)) => {} // WebSocket Close frame (1009 Message Too Big)
+            Some((opcode, _)) => {
+                panic!("expected close/EOF on oversized >64 KiB frame, got opcode {opcode}");
+            }
+        }
+    }
+
+    // 2. Altered-case path against malformed StaticDeviceAuth entry fails closed (401).
+    for (path, auth_hdr) in [
+        ("/ocpp1.6/BAD", None),
+        ("/ocpp1.6/BAD", Some(basic_auth_header("BAD", key_lower))),
+        ("/ocpp1.6/bad", None),
+        ("/ocpp1.6/BAD_ONLY", None),
+        (
+            "/ocpp1.6/BAD_ONLY",
+            Some(basic_auth_header("BAD_ONLY", key_lower)),
+        ),
+    ] {
+        let mut s = connect(harness.ocpp_addr).await;
+        let (code, _, www_auth) =
+            handshake_with_auth(&mut s, path, Some("ocpp1.6"), auth_hdr.as_deref()).await;
+        assert_eq!(code, 401, "expected fail-closed 401 for {path}");
+        assert_eq!(www_auth.as_deref(), Some("Basic realm=\"OCPP\""));
+    }
+
+    // 3. Altered-case path against valid StaticDeviceAuth entry enforces 40-hex key (never None).
+    {
+        let mut s_noauth = connect(harness.ocpp_addr).await;
+        let (code, _, www_auth) =
+            handshake_with_auth(&mut s_noauth, "/ocpp1.6/good", Some("ocpp1.6"), None).await;
+        assert_eq!(code, 401);
+        assert_eq!(www_auth.as_deref(), Some("Basic realm=\"OCPP\""));
+
+        let mut s_ok = connect(harness.ocpp_addr).await;
+        let hdr = basic_auth_header("good", key_lower);
+        let (code, proto, _) =
+            handshake_with_auth(&mut s_ok, "/ocpp1.6/good", Some("ocpp1.6"), Some(&hdr)).await;
+        assert_eq!(code, 101);
+        assert_eq!(proto, "ocpp1.6");
+    }
+}
