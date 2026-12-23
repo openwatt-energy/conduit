@@ -338,6 +338,9 @@ mod tests {
         assert_eq!(session.connector_state, Some(ConnectorStatus::Faulted));
         session.update_connector_status(Some(1), ConnectorStatus::Charging);
         assert_eq!(session.connector_state, Some(ConnectorStatus::Charging));
+        // Routine connectorId: 0 Available MUST NOT overwrite connector 1 Charging.
+        session.update_connector_status(Some(0), ConnectorStatus::Available);
+        assert_eq!(session.connector_state, Some(ConnectorStatus::Charging));
         session.update_connector_status(Some(0), ConnectorStatus::Unavailable);
         assert_eq!(session.connector_state, Some(ConnectorStatus::Unavailable));
 
