@@ -7,9 +7,11 @@
 //! - Absolute `ChargePointMaxProfile` builder (`connectorId: 0`,
 //!   `chargingProfileKind: "Absolute"` — never `"Relative"`).
 //! - Optional post-boot `GetConfiguration` module-version probe payload & parser.
+//! - Autel `Finishing -> Reset` recovery detection (`requires_reset_before_start`).
 //!
-//! See GitLab `openwatt/openwatt-infra#245` §4 and `#258`.
+//! See GitLab `openwatt/openwatt-infra#245` §4, `#258`, and `#259`.
 
+use crate::ocpp::session::{ConnectorStatus, Session};
 use serde_json::Value;
 use std::fmt;
 
@@ -318,11 +320,25 @@ pub fn build_set_charging_profile_payload(limit_amps: f64) -> Value {
     })
 }
 
+/// Suggested caller retry delay (seconds) after an automatic `Reset(Soft)` is
+/// accepted to clear Autel's `Finishing` state.
+pub const AUTEL_FINISHING_RESET_RETRY_AFTER_SECS: u64 = 30;
+
 /// Build the optional post-boot `GetConfiguration` module-version probe payload.
 pub fn build_firmware_probe_payload() -> Value {
     serde_json::json!({
         "key": ["ChargeControlVersion", "PowerControlVersion"]
     })
+}
+
+/// Returns `true` when the Autel MaxiCharger requires a `Soft` `Reset` before
+/// `RemoteStartTransaction` can succeed.
+///
+/// After `RemoteStopTransaction` + `StopTransaction`, Autel firmware holds
+/// connector 1 in `Finishing` indefinitely while the cable remains plugged in
+/// and rejects `RemoteStartTransaction` until unplugged or soft-reset.
+pub fn requires_reset_before_start(session: &Session) -> bool {
+    session.connector_state == Some(ConnectorStatus::Finishing)
 }
 
 #[cfg(test)]
@@ -584,5 +600,32 @@ mod tests {
         assert_eq!(periods[0]["startPeriod"], 0);
         assert_eq!(periods[0]["limit"], 16.0);
         assert!(periods[0].get("numberPhases").is_none());
+    }
+
+    #[test]
+    fn test_requires_reset_before_start_only_when_finishing() {
+        let mut session = Session::new("dev_AUTEL01".to_string());
+        assert!(!requires_reset_before_start(&session));
+
+        for status in [
+            ConnectorStatus::Available,
+            ConnectorStatus::Preparing,
+            ConnectorStatus::Charging,
+            ConnectorStatus::SuspendedEVSE,
+            ConnectorStatus::SuspendedEV,
+            ConnectorStatus::Reserved,
+            ConnectorStatus::Unavailable,
+            ConnectorStatus::Faulted,
+            ConnectorStatus::Unknown("Other".into()),
+        ] {
+            session.connector_state = Some(status.clone());
+            assert!(
+                !requires_reset_before_start(&session),
+                "should not require reset for {status:?}"
+            );
+        }
+
+        session.connector_state = Some(ConnectorStatus::Finishing);
+        assert!(requires_reset_before_start(&session));
     }
 }

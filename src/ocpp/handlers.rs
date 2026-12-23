@@ -7,7 +7,7 @@
 //! always returned.
 
 use crate::devices::DEVICE_TELEMETRY_MEASUREMENT;
-use crate::ocpp::session::Session;
+use crate::ocpp::session::{ConnectorStatus, Session};
 use crate::ocpp::{ADAPTER_ID, CHANNEL_TAG};
 use crate::parser::{FieldValue, ParsedReading};
 use chrono::{SecondsFormat, Utc};
@@ -94,15 +94,15 @@ fn authorize(session: &Session, payload: &Value, timestamp_ns: i64) -> HandledCa
     }
 }
 
-fn status_notification(session: &Session, payload: &Value, timestamp_ns: i64) -> HandledCall {
-    let status = payload
-        .get("status")
-        .and_then(|v| v.as_str())
-        .unwrap_or("Unknown");
+fn status_notification(session: &mut Session, payload: &Value, timestamp_ns: i64) -> HandledCall {
+    let status = bounded_string(payload, "status").unwrap_or_else(|| "Unknown".to_string());
+    let connector_id = payload.get("connectorId").and_then(|v| v.as_u64());
+    session.update_connector_status(connector_id, ConnectorStatus::from_ocpp_str(&status));
+
     let charging = status == "Charging";
 
     let mut fields = vec![
-        ("state".to_string(), FieldValue::String(status.to_string())),
+        ("state".to_string(), FieldValue::String(status)),
         ("charging".to_string(), FieldValue::Boolean(charging)),
     ];
     if let Some(err) = bounded_string(payload, "errorCode") {
@@ -121,7 +121,16 @@ fn status_notification(session: &Session, payload: &Value, timestamp_ns: i64) ->
     }
 }
 
-fn meter_values(session: &Session, payload: &Value, timestamp_ns: i64) -> HandledCall {
+fn meter_values(session: &mut Session, payload: &Value, timestamp_ns: i64) -> HandledCall {
+    if let Some(tx_id) = payload
+        .get("transactionId")
+        .and_then(|v| v.as_u64())
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|&id| id > 0)
+    {
+        session.recover_transaction_id(tx_id);
+    }
+
     let mut readings = Vec::new();
 
     let Some(meter_values) = payload.get("meterValue").and_then(|v| v.as_array()) else {
@@ -187,7 +196,11 @@ fn start_transaction(session: &mut Session, payload: &Value, timestamp_ns: i64) 
 
 fn stop_transaction(session: &mut Session, payload: &Value, timestamp_ns: i64) -> HandledCall {
     let meter_stop = payload.get("meterStop").and_then(|v| v.as_i64());
-    let (_tx, delta) = session.end_transaction(meter_stop);
+    let transaction_id = payload
+        .get("transactionId")
+        .and_then(|v| v.as_u64())
+        .and_then(|v| u32::try_from(v).ok());
+    let (_tx, delta) = session.end_transaction(transaction_id, meter_stop);
 
     let mut fields = Vec::new();
     if let Some(id_tag) = bounded_string(payload, "idTag") {
@@ -735,5 +748,162 @@ mod tests {
         );
         assert_eq!(s.active_transaction_id, None);
         assert!(stop.readings.is_empty());
+    }
+
+    #[test]
+    fn test_status_notification_connector_scoping_and_sanitization() {
+        let mut s = session();
+
+        // Connector 1 enters Finishing.
+        let h1 = handle_call(
+            &mut s,
+            "StatusNotification",
+            &serde_json::json!({"connectorId": 1, "status": "Finishing"}),
+            1,
+        );
+        assert_eq!(s.connector_state, Some(ConnectorStatus::Finishing));
+        assert_eq!(
+            fields_map(&h1.readings[0]).get("state"),
+            Some(&&FieldValue::String("Finishing".into()))
+        );
+        assert!(h1.readings[0]
+            .tags
+            .contains(&("channel".to_string(), "0".to_string())));
+
+        // Connector 0 Available MUST NOT overwrite connector 1's Finishing state,
+        // while still emitting device_telemetry with channel="0".
+        let h2 = handle_call(
+            &mut s,
+            "StatusNotification",
+            &serde_json::json!({"connectorId": 0, "status": "Available"}),
+            2,
+        );
+        assert_eq!(s.connector_state, Some(ConnectorStatus::Finishing));
+        assert_eq!(
+            fields_map(&h2.readings[0]).get("state"),
+            Some(&&FieldValue::String("Available".into()))
+        );
+
+        // Control chars and oversized status strings are sanitized via bounded_string.
+        let oversized = format!("Ch\narg\ting{}", "x".repeat(200));
+        let h3 = handle_call(
+            &mut s,
+            "StatusNotification",
+            &serde_json::json!({"connectorId": 1, "status": oversized}),
+            3,
+        );
+        let FieldValue::String(sanitized) = fields_map(&h3.readings[0]).get("state").unwrap()
+        else {
+            panic!("expected string state");
+        };
+        assert_eq!(sanitized.len(), 128);
+        assert!(sanitized.starts_with("Charging"));
+        assert!(!sanitized.contains('\n'));
+        assert!(!sanitized.contains('\t'));
+
+        // Control-only status falls back to "Unknown".
+        let h4 = handle_call(
+            &mut s,
+            "StatusNotification",
+            &serde_json::json!({"connectorId": 1, "status": "\r\n\t"}),
+            4,
+        );
+        assert_eq!(
+            fields_map(&h4.readings[0]).get("state"),
+            Some(&&FieldValue::String("Unknown".into()))
+        );
+        assert_eq!(
+            s.connector_state,
+            Some(ConnectorStatus::Unknown("Unknown".into()))
+        );
+    }
+
+    #[test]
+    fn test_stop_transaction_mismatched_id_preserves_active_session() {
+        let mut s = session();
+        let start = handle_call(
+            &mut s,
+            "StartTransaction",
+            &serde_json::json!({"connectorId": 1, "idTag": "RFID-1", "meterStart": 1000}),
+            1,
+        );
+        assert_eq!(start.response["transactionId"], 1);
+        assert_eq!(s.active_transaction_id, Some(1));
+
+        // Late StopTransaction for stale transactionId=99: ACKed, records meter_stop_wh,
+        // does NOT clear active_transaction_id and does NOT emit energy_session_wh.
+        let stale_stop = handle_call(
+            &mut s,
+            "StopTransaction",
+            &serde_json::json!({"transactionId": 99, "meterStop": 5000}),
+            2,
+        );
+        assert_eq!(
+            stale_stop.response,
+            serde_json::json!({"idTagInfo": {"status": "Accepted"}})
+        );
+        assert_eq!(s.active_transaction_id, Some(1));
+        let f_stale = fields_map(&stale_stop.readings[0]);
+        assert_eq!(
+            f_stale.get("meter_stop_wh"),
+            Some(&&FieldValue::Integer(5000))
+        );
+        assert_eq!(f_stale.get("energy_session_wh"), None);
+
+        // Matching StopTransaction(1) now completes the active transaction cleanly.
+        let real_stop = handle_call(
+            &mut s,
+            "StopTransaction",
+            &serde_json::json!({"transactionId": 1, "meterStop": 1600}),
+            3,
+        );
+        assert_eq!(s.active_transaction_id, None);
+        let f_real = fields_map(&real_stop.readings[0]);
+        assert_eq!(
+            f_real.get("energy_session_wh"),
+            Some(&&FieldValue::Integer(600))
+        );
+    }
+
+    #[test]
+    fn test_meter_values_recovers_transaction_id_without_bogus_energy_delta() {
+        let mut s = session();
+        assert_eq!(s.active_transaction_id, None);
+
+        // transactionId: 0 is ignored.
+        let _ = handle_call(
+            &mut s,
+            "MeterValues",
+            &serde_json::json!({"connectorId": 1, "transactionId": 0, "meterValue": []}),
+            1,
+        );
+        assert_eq!(s.active_transaction_id, None);
+
+        // Positive transactionId restores active_transaction_id.
+        let _ = handle_call(
+            &mut s,
+            "MeterValues",
+            &serde_json::json!({
+                "connectorId": 1,
+                "transactionId": 7,
+                "meterValue": [{
+                    "sampledValue": [{"measurand": "Power.Active.Import", "unit": "W", "value": "3680"}]
+                }]
+            }),
+            2,
+        );
+        assert_eq!(s.active_transaction_id, Some(7));
+
+        // Subsequent StopTransaction(7) clears active tx without fabricating energy_session_wh.
+        let stop = handle_call(
+            &mut s,
+            "StopTransaction",
+            &serde_json::json!({"transactionId": 7, "meterStop": 25000}),
+            3,
+        );
+        assert_eq!(s.active_transaction_id, None);
+        let f = fields_map(&stop.readings[0]);
+        assert_eq!(f.get("meter_stop_wh"), Some(&&FieldValue::Integer(25000)));
+        assert_eq!(f.get("energy_session_wh"), None);
     }
 }

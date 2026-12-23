@@ -125,6 +125,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 strict: config.ocpp.strict_firmware_floor,
                 ignore_floor: config.ocpp.ignore_firmware_floor,
             },
+            default_id_tag: config.ocpp.default_id_tag,
         };
 
         tokio::spawn(async move {
