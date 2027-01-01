@@ -66,6 +66,10 @@ fn escape_lp_string(v: &str) -> String {
     out
 }
 
+/// InfluxDB points are stored at whole-second resolution. Sub-second arrival
+/// jitter barely compresses (~6.5 bytes per value against ~0.3).
+const NANOS_PER_SECOND: i64 = 1_000_000_000;
+
 impl ParsedReading {
     pub fn to_line_protocol(&self, default_measurement: &str) -> String {
         let mut s = String::new();
@@ -115,8 +119,11 @@ impl ParsedReading {
             }
         }
 
+        // Still written as nanoseconds, so the writer keeps `precision=ns`.
+        let timestamp_ns = self.timestamp_ns - self.timestamp_ns.rem_euclid(NANOS_PER_SECOND);
+
         s.push(' ');
-        s.push_str(&self.timestamp_ns.to_string());
+        s.push_str(&timestamp_ns.to_string());
 
         s
     }
@@ -240,6 +247,23 @@ mod tests {
     use std::collections::HashMap;
 
     #[test]
+    fn test_to_line_protocol_truncates_timestamp_to_whole_seconds() {
+        let reading = ParsedReading {
+            measurement: None,
+            ow_id: "p1m5_TEST".to_string(),
+            device_type: String::new(),
+            sn_or_mac: String::new(),
+            tags: Vec::new(),
+            fields: vec![("v_l1".to_string(), FieldValue::Integer(230))],
+            timestamp_ns: 1_766_180_000_999_999_999,
+        };
+
+        assert!(reading
+            .to_line_protocol("p1_dongles")
+            .ends_with(" 1766180000000000000"));
+    }
+
+    #[test]
     fn test_to_line_protocol_escapes_string_fields_and_strips_control_chars() {
         let reading = ParsedReading {
             measurement: Some("device_telemetry".into()),
@@ -258,13 +282,13 @@ mod tests {
                 ),
                 ("grid_voltage_l1_v".into(), FieldValue::Float(236.0)),
             ],
-            timestamp_ns: 123456,
+            timestamp_ns: 123_000_000_000,
         };
 
         let lp = reading.to_line_protocol("p1_dongles");
         assert_eq!(
             lp,
-            "device_telemetry,ow_id=dev_sma_01,gateway_id=ow_aabbccddeeff,adapter=sma_modbus_tcp,channel=0 note=\"a\\\\b\\\"c  d e\\\\\\\"\",grid_voltage_l1_v=236 123456"
+            "device_telemetry,ow_id=dev_sma_01,gateway_id=ow_aabbccddeeff,adapter=sma_modbus_tcp,channel=0 note=\"a\\\\b\\\"c  d e\\\\\\\"\",grid_voltage_l1_v=236 123000000000"
         );
         assert!(!lp.contains('\n'));
         assert!(!lp.contains('\r'));
@@ -635,12 +659,12 @@ mod tests {
                 ("empty_after_strip".into(), r"\\\".into()),
             ],
             fields: vec![("v_l1".into(), FieldValue::Float(230.0))],
-            timestamp_ns: 42,
+            timestamp_ns: 42_000_000_000,
         };
         let lp = reading.to_line_protocol("p1_dongles");
         assert_eq!(
             lp,
-            "p1_dongles,ow_id=p1m5_TEST,device_type=P1M5,channel=0 v_l1=230 42"
+            "p1_dongles,ow_id=p1m5_TEST,device_type=P1M5,channel=0 v_l1=230 42000000000"
         );
     }
 }
