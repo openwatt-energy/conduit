@@ -1296,9 +1296,13 @@ mod tests {
             "nested_arr": [1, 2]
         }"#;
 
-        let reading =
-            parse_lan_telemetry("sma_3001234567", "ow_d4d4da855ea8", payload, 1_700_000_000)
-                .unwrap();
+        let reading = parse_lan_telemetry(
+            "sma_3001234567",
+            "ow_d4d4da855ea8",
+            payload,
+            1_700_000_000_000_000_000,
+        )
+        .unwrap();
 
         assert_eq!(reading.measurement.as_deref(), Some("device_telemetry"));
         assert_eq!(reading.ow_id, "dev_sma_3001234567");
@@ -1310,7 +1314,7 @@ mod tests {
                 ("channel".to_string(), "0".to_string()),
             ]
         );
-        assert_eq!(reading.timestamp_ns, 1_700_000_000);
+        assert_eq!(reading.timestamp_ns, 1_700_000_000_000_000_000);
 
         let lp = reading.to_line_protocol("p1_dongles");
         assert!(lp.starts_with(
@@ -1327,7 +1331,7 @@ mod tests {
         assert!(!lp.contains("extra_null"));
         assert!(!lp.contains("nested_obj"));
         assert!(!lp.contains("nested_arr"));
-        assert!(lp.ends_with(" 1700000000"));
+        assert!(lp.ends_with(" 1700000000000000000"));
 
         // Alternating whole number 236 vs decimal 236.42 both serialize as FieldValue::Float (no `i`)
         let payload2 = br#"{"online":true,"grid_voltage_l1_v":236.42}"#;

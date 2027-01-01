@@ -158,7 +158,12 @@ mod tests {
         }"#;
 
         let outcome = SHELLY_GEN2_MQTT
-            .parse_telemetry("dev_plug01", "status/switch:0", payload, 1_700_000_000)
+            .parse_telemetry(
+                "dev_plug01",
+                "status/switch:0",
+                payload,
+                1_700_000_000_000_000_000,
+            )
             .unwrap();
 
         let reading = match outcome {
@@ -198,14 +203,14 @@ mod tests {
         assert!(lp.contains("voltage_v=231.4"));
         assert!(lp.contains("current_a=5.382"));
         assert!(lp.contains("temp_c=41.2"));
-        assert!(lp.ends_with(" 1700000000"));
+        assert!(lp.ends_with(" 1700000000000000000"));
     }
 
     #[test]
     fn test_parse_non_pm_simple_relay_output_only() {
         let payload = br#"{"id": 0, "source": "switch", "output": false}"#;
         let outcome = SHELLY_GEN2_MQTT
-            .parse_telemetry("dev_relay01", "status/switch:0", payload, 42)
+            .parse_telemetry("dev_relay01", "status/switch:0", payload, 42_000_000_000)
             .unwrap();
 
         let reading = match outcome {
@@ -219,7 +224,7 @@ mod tests {
         );
         assert_eq!(
             reading.to_line_protocol("p1_dongles"),
-            "device_telemetry,ow_id=dev_relay01,adapter=shelly_gen2_mqtt,channel=0 state_on=false 42"
+            "device_telemetry,ow_id=dev_relay01,adapter=shelly_gen2_mqtt,channel=0 state_on=false 42000000000"
         );
     }
 
