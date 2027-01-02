@@ -1,12 +1,50 @@
 use super::config;
 use super::{FieldValue, ParsedReading};
+use chrono::NaiveDateTime;
+
+/// OBIS code of the meter's own clock, as `YYMMDDhhmmssX` local time.
+const METER_TIME_OBIS: &str = "0-0:1.0.0";
+
+/// How far the meter time may lag behind the arrival time and still be used.
+/// Kept well under the 5 minutes after which a silent dongle counts as degraded.
+const MAX_METER_LAG_NS: i64 = 120 * 1_000_000_000;
+
+/// How far the meter time may run ahead of the arrival time and still be used.
+const MAX_METER_LEAD_NS: i64 = 60 * 1_000_000_000;
+
+/// Timestamp for a reading: the meter's own time when it is usable, so that
+/// telegrams delayed and delivered in one burst keep their real spacing.
+/// Falls back to the arrival time when the meter time is missing, malformed,
+/// or too far from it (unset or drifted meter clock).
+fn reading_timestamp_ns(meter_time: Option<&str>, arrival_ns: i64) -> i64 {
+    meter_time
+        .and_then(parse_meter_time_ns)
+        .filter(|&meter_ns| {
+            (-MAX_METER_LAG_NS..=MAX_METER_LEAD_NS).contains(&meter_ns.saturating_sub(arrival_ns))
+        })
+        .unwrap_or(arrival_ns)
+}
+
+/// Parse a DSMR timestamp to Unix nanoseconds. The suffix gives the offset of
+/// Belgian and Luxembourg local time: `W` is UTC+1 (winter), `S` is UTC+2.
+fn parse_meter_time_ns(value: &str) -> Option<i64> {
+    let (local, utc_offset_s) = match value.strip_suffix('W') {
+        Some(local) => (local, 3600),
+        None => (value.strip_suffix('S')?, 7200),
+    };
+    if local.len() != 12 || !local.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let local = NaiveDateTime::parse_from_str(local, "%y%m%d%H%M%S").ok()?;
+    (local.and_utc().timestamp() - utc_offset_s).checked_mul(1_000_000_000)
+}
 
 /// Parse v1.0.47+ JSON telemetry payload (data/readings topic).
 /// Field mappings are driven by configs/p1m5.json.
 pub fn parse_json_data(
     json: &serde_json::Value,
     ow_id: &str,
-    timestamp_ns: i64,
+    arrival_ns: i64,
 ) -> Result<ParsedReading, String> {
     let cfg = &config::get_config().p1m5.topics["data/readings"].fields;
     let mut fields = Vec::new();
@@ -34,7 +72,10 @@ pub fn parse_json_data(
         sn_or_mac: String::new(),
         tags: Vec::new(),
         fields,
-        timestamp_ns,
+        timestamp_ns: reading_timestamp_ns(
+            json.get(METER_TIME_OBIS).and_then(|v| v.as_str()),
+            arrival_ns,
+        ),
     })
 }
 
@@ -70,9 +111,10 @@ pub fn parse_json_config(
 }
 
 /// Parse a DSMR-format telegram (raw OBIS lines) — backward compat.
-pub fn parse_dsmr(text: &str, ow_id: &str, timestamp_ns: i64) -> Result<ParsedReading, String> {
+pub fn parse_dsmr(text: &str, ow_id: &str, arrival_ns: i64) -> Result<ParsedReading, String> {
     let mut fields = Vec::new();
     let mut _sn = String::new();
+    let mut meter_time = None;
 
     for line in text.lines() {
         let line = line.trim();
@@ -84,6 +126,9 @@ pub fn parse_dsmr(text: &str, ow_id: &str, timestamp_ns: i64) -> Result<ParsedRe
         if let Some((key, value)) = parse_obis_line(line) {
             if key == "0-0:96.1.255" || key == "0-0:96.1.0" {
                 _sn = value.trim_matches('"').to_string();
+            }
+            if key == METER_TIME_OBIS {
+                meter_time = Some(value.clone());
             }
             if let Some((field_name, field_value)) = map_obis_to_field(&key, &value) {
                 fields.push((field_name, field_value));
@@ -102,7 +147,7 @@ pub fn parse_dsmr(text: &str, ow_id: &str, timestamp_ns: i64) -> Result<ParsedRe
         sn_or_mac: String::new(),
         tags: Vec::new(),
         fields,
-        timestamp_ns,
+        timestamp_ns: reading_timestamp_ns(meter_time.as_deref(), arrival_ns),
     })
 }
 
@@ -455,5 +500,61 @@ mod tests {
         assert!(lp.contains("v_l1=230"));
         assert!(lp.contains("w_delivered=500i"));
         assert!(lp.contains("1234567890000000000"));
+    }
+
+    // 2027-01-02T09:19:04Z
+    const METER_UTC_NS: i64 = 1_798_881_544_000_000_000;
+    const SECOND_NS: i64 = 1_000_000_000;
+
+    #[test]
+    fn test_parse_meter_time_handles_winter_and_summer_offsets() {
+        assert_eq!(parse_meter_time_ns("270102101904W"), Some(METER_UTC_NS));
+        assert_eq!(parse_meter_time_ns("270102111904S"), Some(METER_UTC_NS));
+    }
+
+    #[test]
+    fn test_parse_meter_time_rejects_malformed_values() {
+        for value in [
+            "",
+            "W",
+            "270102101904",
+            "270102101904X",
+            "2701021019W",
+            "271302101904W",
+            "+70102101904W",
+            "27010210190é",
+        ] {
+            assert_eq!(parse_meter_time_ns(value), None, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn test_reading_timestamp_uses_meter_time_only_near_arrival() {
+        let meter = Some("270102101904W");
+        for lag_s in [-60, 0, 25, 120] {
+            let arrival = METER_UTC_NS + lag_s * SECOND_NS;
+            assert_eq!(reading_timestamp_ns(meter, arrival), METER_UTC_NS);
+        }
+        for lag_s in [-61, 121, 86_400] {
+            let arrival = METER_UTC_NS + lag_s * SECOND_NS;
+            assert_eq!(reading_timestamp_ns(meter, arrival), arrival);
+        }
+        assert_eq!(reading_timestamp_ns(None, 42), 42);
+    }
+
+    #[test]
+    fn test_parsers_stamp_readings_with_meter_time() {
+        let arrival = METER_UTC_NS + 12 * SECOND_NS;
+
+        let json = serde_json::json!({
+            "0-0:1.0.0": "270102101904W",
+            "1-0:32.7.0": { "value": 230.0 }
+        });
+        let from_json = parse_json_data(&json, "p1m5_TEST", arrival).unwrap();
+        assert_eq!(from_json.timestamp_ns, METER_UTC_NS);
+
+        let telegram = "0-0:1.0.0(270102101904W)\n1-0:32.7.0(230.0*V)\n";
+        let from_dsmr = parse_dsmr(telegram, "p1m5_TEST", arrival).unwrap();
+        assert_eq!(from_dsmr.timestamp_ns, METER_UTC_NS);
     }
 }
